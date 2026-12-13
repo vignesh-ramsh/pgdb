@@ -17,6 +17,7 @@ Three kinds of output:
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -545,10 +546,13 @@ BOOTSTRAP_FUNCTIONS_SQL: list[str] = [
             FROM _field_registry
             WHERE "table" = TG_TABLE_NAME AND type = 'TABLE' AND ref_table IS NOT NULL
         LOOP
+            -- updated_by too: a child row is deleted by whoever deleted its parent, and that is who its own
+            -- history (arc_audit_*) and its Trash entry should name — not whoever last edited it.
             EXECUTE format(
-                'UPDATE %I SET _state = 99 WHERE parent = $1 AND _state IS DISTINCT FROM 99',
+                'UPDATE %I SET _state = 99, updated_by = COALESCE($2, updated_by) '
+                'WHERE parent = $1 AND _state IS DISTINCT FROM 99',
                 child.name
-            ) USING OLD.id;
+            ) USING OLD.id, to_jsonb(NEW)->>'updated_by';
         END LOOP;
 
         EXECUTE format('DELETE FROM %I WHERE id = $1', TG_TABLE_NAME) USING OLD.id;
@@ -586,52 +590,101 @@ def audit_table_sql(plugin: str) -> list[str]:
         f"""
         CREATE OR REPLACE FUNCTION arc_audit_{plugin}() RETURNS trigger AS $$
         DECLARE
-            new_json jsonb := to_jsonb(NEW);
-            old_json jsonb := to_jsonb(OLD);
+            new_json    jsonb := to_jsonb(NEW);
+            old_json    jsonb := to_jsonb(OLD);
+            ignored     text[] := '{{}}';
+            hidden      text[] := '{{}}';
+            before_diff jsonb;
+            after_diff  jsonb;
+            recorded    jsonb;
+            actor       text;
+            who         text;
+            col         text;
         BEGIN
-            -- INSERT writes no audit row at all — a product decision (not
-            -- the original "INSERT is never a no-op" reasoning this
-            -- function used to state, which was true but beside the
-            -- point): a row's creation is already on the row itself
-            -- (created_by/created_at), and the audit trail is meant to
-            -- start once something is actually CHANGED, not restate the
-            -- row's own first values back at it. A genuinely no-op UPDATE
-            -- (every column identical) also writes nothing — arc_set_
-            -- updated_at (a BEFORE trigger, always fires first) already
-            -- leaves updated_at itself untouched in that same case, so
-            -- old_json = new_json here means the whole row, updated_at
-            -- included, is unchanged. DELETE has no such thing as a
-            -- no-op — always recorded.
-            IF TG_OP = 'INSERT' OR (TG_OP = 'UPDATE' AND old_json = new_json) THEN
-                RETURN NEW;
+            -- Who did it: the user the caller named for this transaction (pgdb sets arc.audit_by for a restore
+            -- from the Trash and for a hard delete, where no updated_by is written), else the row's own stamp.
+            -- changed_by goes through the jsonb representation, not a direct NEW.updated_by/OLD.updated_by
+            -- struct reference: this function is shared across every audited table for the plugin, and a
+            -- "system": true table (pgdb.model) self-declares its own columns — it has no auto-injected
+            -- updated_by at all. ->>'key' on jsonb degrades to NULL when the key's absent instead of raising
+            -- "record has no field", so this works for both table shapes without knowing which one it's on.
+            actor := NULLIF(current_setting('arc.audit_by', true), '');
+            who := COALESCE(
+                actor,
+                new_json->>'updated_by', new_json->>'created_by',
+                old_json->>'updated_by', old_json->>'created_by'
+            );
+
+            IF TG_OP = 'INSERT' THEN
+                -- A new row is not an update: nothing is recorded — its creation is already on the row itself
+                -- (created_by/created_at). The one INSERT that is recorded is a row put back from the Trash,
+                -- which says so (arc.audit_event, set by the restore for its own transaction only).
+                IF current_setting('arc.audit_event', true) = 'restored' THEN
+                    recorded := jsonb_build_object('event', 'restored');
+                ELSE
+                    RETURN NEW;
+                END IF;
+
+            ELSIF TG_OP = 'DELETE' THEN
+                -- A soft delete ends in a real DELETE of a row whose _state is 99 (arc_soft_delete_to_trash):
+                -- it was already recorded when _state was set, below. Any other DELETE (a "system": true
+                -- table has no soft delete) is recorded here.
+                IF old_json->>'_state' = '99' THEN
+                    RETURN OLD;
+                END IF;
+                recorded := jsonb_build_object('event', 'deleted');
+
+            ELSIF new_json->>'_state' = '99' AND old_json->>'_state' IS DISTINCT FROM '99' THEN
+                -- Setting _state to 99 IS the delete: one "deleted" row, no values — the row itself goes to the
+                -- Trash with all of them, and this row has who and when.
+                recorded := jsonb_build_object('event', 'deleted');
+
+            ELSE
+                -- The fields' audit options, as this trigger's arguments (pgdb.ddl.audit_attach_sql): a JSON
+                -- list of the fields marked audit_ignore, then of those marked audit_hide. A trigger attached
+                -- without arguments (no such fields, or attached before they existed) leaves nothing out and
+                -- hides nothing.
+                IF TG_NARGS > 0 THEN
+                    ignored := ARRAY(SELECT jsonb_array_elements_text(TG_ARGV[0]::jsonb));
+                END IF;
+                IF TG_NARGS > 1 THEN
+                    hidden := ARRAY(SELECT jsonb_array_elements_text(TG_ARGV[1]::jsonb));
+                END IF;
+
+                -- Only the fields that really changed: each with its value before and after. The fields
+                -- marked audit_ignore are never recorded — not even when the row changes in another field
+                -- too — and updated_at / updated_by, which the database stamps on every change, are not
+                -- something anyone edited (the audit row has its own time, and changed_by).
+                SELECT COALESCE(jsonb_object_agg(n.key, old_json -> n.key), '{{}}'::jsonb),
+                       COALESCE(jsonb_object_agg(n.key, n.value), '{{}}'::jsonb)
+                  INTO before_diff, after_diff
+                  FROM jsonb_each(new_json) AS n
+                 WHERE n.key <> ALL (ignored)
+                   AND n.key NOT IN ('updated_at', 'updated_by')
+                   AND (old_json -> n.key) IS DISTINCT FROM n.value;
+
+                -- Nothing left but ignored fields (a last_login_at on every sign-in) or a change that
+                -- changed nothing: no history row.
+                IF before_diff = '{{}}'::jsonb THEN
+                    RETURN NEW;
+                END IF;
+
+                -- Fields marked audit_hide: that one changed is recorded, its value never — always four
+                -- asterisks, whatever the value was and however long.
+                FOREACH col IN ARRAY hidden LOOP
+                    IF before_diff ? col THEN
+                        before_diff := jsonb_set(before_diff, ARRAY[col], '"****"'::jsonb);
+                        after_diff := jsonb_set(after_diff, ARRAY[col], '"****"'::jsonb);
+                    END IF;
+                END LOOP;
+
+                -- "format": "diff" says the two sides hold only the changed fields (older rows hold the whole
+                -- row twice: admin.audit_api reads both).
+                recorded := jsonb_build_object('before', before_diff, 'after', after_diff, 'format', 'diff');
             END IF;
 
-            -- changed_by goes through the jsonb representation, not a direct
-            -- NEW.updated_by/OLD.updated_by struct reference: this function is
-            -- shared across every audited table for the plugin, and a
-            -- "system": true table (pgdb.model) self-declares its own
-            -- columns — it has no auto-injected updated_by at all. ->>'key' on
-            -- jsonb degrades to NULL when the key's absent instead of raising
-            -- "record has no field", so this works for both table shapes
-            -- without the function needing to know which one it's on.
-            --
-            -- 'before' is always old_json, unconditionally, now that INSERT
-            -- returns above before ever reaching this statement — only
-            -- UPDATE (a real change) and DELETE still get here, and both
-            -- always have a real OLD row.
             INSERT INTO "{table}" ("table", row_id, changes, changed_by)
-            VALUES (
-                TG_TABLE_NAME,
-                COALESCE(NEW.id, OLD.id),
-                jsonb_build_object(
-                    'before', old_json,
-                    'after',  CASE WHEN TG_OP = 'DELETE' THEN NULL ELSE new_json END
-                ),
-                COALESCE(
-                    new_json->>'updated_by', new_json->>'created_by',
-                    old_json->>'updated_by', old_json->>'created_by'
-                )
-            );
+            VALUES (TG_TABLE_NAME, COALESCE(NEW.id, OLD.id), recorded, who);
             RETURN COALESCE(NEW, OLD);
         END;
         $$ LANGUAGE plpgsql
@@ -639,10 +692,24 @@ def audit_table_sql(plugin: str) -> list[str]:
     ]
 
 
-def audit_attach_sql(table: str, plugin: str) -> list[str]:
+def audit_trigger_args(ignore: Sequence[str] = (), hide: Sequence[str] = ()) -> list[str]:
+    """The audit trigger's arguments for a table's audit options (its fields marked audit_ignore / audit_hide): two
+    JSON lists, or none at all when the table has neither — the trigger then records every change, as it
+    always has. pgdb.migrate compares these with the live trigger's (introspect.trigger_args). Sorted: the
+    trigger doesn't care about order, so moving fields around in the file is not an audit change."""
+    if not ignore and not hide:
+        return []
+    return [json.dumps(sorted(ignore)), json.dumps(sorted(hide))]
+
+
+def audit_attach_sql(
+    table: str, plugin: str, ignore: Sequence[str] = (), hide: Sequence[str] = ()
+) -> list[str]:
     trigger = f"arc_audit_{plugin}"
+    # The names are column names pgdb.model already checked; quoted as SQL string literals all the same.
+    args = ", ".join("'" + a.replace("'", "''") + "'" for a in audit_trigger_args(ignore, hide))
     return [
         f'DROP TRIGGER IF EXISTS {trigger} ON "{table}"',
         f'CREATE TRIGGER {trigger} AFTER INSERT OR UPDATE OR DELETE ON "{table}" '
-        f"FOR EACH ROW EXECUTE FUNCTION {trigger}()",
+        f"FOR EACH ROW EXECUTE FUNCTION {trigger}({args})",
     ]

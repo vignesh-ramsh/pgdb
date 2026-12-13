@@ -211,6 +211,16 @@ class TableSchema:
     def all_fields(self) -> list[Field]:
         return [*self.system_fields, *self.fields]
 
+    @property
+    def audit_ignore(self) -> tuple[str, ...]:
+        """Names of the fields marked "audit_ignore" (Field.audit_ignore), in file order."""
+        return tuple(f.name for f in self.fields if f.audit_ignore)
+
+    @property
+    def audit_hide(self) -> tuple[str, ...]:
+        """Names of the fields marked "audit_hide" (Field.audit_hide), in file order."""
+        return tuple(f.name for f in self.fields if f.audit_hide)
+
     def column_fields(self) -> list[Field]:
         return [f for f in self.all_fields() if f.is_column()]
 
@@ -530,6 +540,13 @@ def load_schema_file(path: Path, *, plugin: str) -> TableSchema:
             f"{path}: table '{table}' declares \"primary_key\": true on field "
             f"'{pk_fields[0].name}', but only a \"system\": true table may do that "
             f"— this table already gets its 'id' auto-injected."
+        )
+
+    marked = [f.name for f in fields if f.audit_ignore or f.audit_hide]
+    if marked and not audit:
+        raise SchemaError(
+            f"{path}: {', '.join(marked)} {'is' if len(marked) == 1 else 'are'} marked audit_ignore/audit_hide, "
+            f'but the table has no "audit": true — without an audit trail it does nothing.'
         )
 
     return TableSchema(

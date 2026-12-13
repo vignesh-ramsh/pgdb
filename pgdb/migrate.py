@@ -53,6 +53,7 @@ import heapq
 import json
 import logging
 import re
+import time
 import zlib
 from dataclasses import dataclass, replace
 from dataclasses import field as dc_field
@@ -80,6 +81,13 @@ MIGRATE_LOCK_KEY = zlib.crc32(b"arc_psqldb_migrate")
 #: How long one DDL statement of a migration may wait for its table lock before
 #: the migration fails (and rolls back) instead of freezing the table's traffic.
 MIGRATION_LOCK_TIMEOUT = "30s"
+
+#: How long this side waits for one migration statement (asyncpg's per-call `timeout=`). The pool's own
+#: client-side limit (pgdb_client_query_timeout_ms, sized for application queries: 35 s by default) would
+#: give up on a long CREATE INDEX, type rewrite or _trash snapshot that the migration lets PostgreSQL run for
+#: as long as it needs (statement_timeout 0, apply_plan). asyncpg has no per-call "no limit", so this is a
+#: very long one instead: a week.
+LONG_STATEMENT_TIMEOUT_SECONDS = 7 * 24 * 3600.0
 
 OpKind = Literal[
     "create_table",
@@ -118,7 +126,9 @@ class Op:
     source: OpSource = "schema"
     # True for exactly 4 append sites in build_plan: the shared trigger-
     # function CREATE OR REPLACE, "ensure audit table exists", "ensure
-    # index", and "attach audit trigger" — all idempotent SQL, appended
+    # index", and "attach audit trigger" (unless the table's audit options
+    # differ from the live trigger's: then that one is a real change, shown
+    # for review — see build_plan) — all idempotent SQL, appended
     # UNCONDITIONALLY on every single build_plan() call regardless of
     # whether anything actually changed (deliberately: this is the
     # self-healing mechanism that re-establishes a trigger/index someone
@@ -184,8 +194,59 @@ class MigrationError(RuntimeError):
     pass
 
 
+def _audit_options_text(ignore: tuple[str, ...], hide: tuple[str, ...]) -> str:
+    """How a plan describes a table's audit options (its fields marked audit_ignore / audit_hide)."""
+    parts = []
+    if ignore:
+        parts.append(", ".join(ignore) + " never recorded")
+    if hide:
+        parts.append(", ".join(hide) + " shown as ****")
+    return "; ".join(parts) or "every change recorded, nothing hidden"
+
+
+MIGRATION_LOCK_WAIT_KEY = "pgdb_migration_lock_wait_seconds"
+DEFAULT_MIGRATION_LOCK_WAIT_SECONDS = 900
+
+
+def _migration_lock_wait_seconds() -> float | None:
+    """How long to wait for another migrate to finish: the setting, the default when it is unset or
+    unusable, None (wait for ever) when it is 0."""
+    try:
+        value = float(arc.settings.get(MIGRATION_LOCK_WAIT_KEY))
+    except Exception:  # noqa: BLE001 - settings not declared (a bare test), unset or not a number
+        value = float(DEFAULT_MIGRATION_LOCK_WAIT_SECONDS)
+    if value < 0:
+        value = float(DEFAULT_MIGRATION_LOCK_WAIT_SECONDS)
+    return value or None
+
+
+async def _describe_stuck_lock(conn: Any, waited: float) -> str:
+    """The error for a migrate that gave up waiting: who holds the lock and how to free it."""
+    holder = ""
+    try:
+        row = await conn.fetchrow(
+            "SELECT a.pid, a.application_name AS app, now() - a.backend_start AS up, a.state, left(a.query, 80) AS q "
+            "FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid "
+            "WHERE l.locktype = 'advisory' AND l.granted AND l.objid = $1 AND a.pid <> pg_backend_pid() LIMIT 1",
+            MIGRATE_LOCK_KEY,
+        )
+        if row:
+            app = f"{row['app']}, " if row["app"] else ""
+            holder = (
+                f" It is held by database session {row['pid']} ({app}connected {str(row['up']).split('.')[0]}, "
+                f"{row['state']}, last query: {row['q']!r}). If that migrate is stuck, end it "
+                f"(`SELECT pg_terminate_backend({row['pid']});`, or stop its process) and run this again."
+            )
+    except Exception:  # noqa: BLE001 - the explanation is a courtesy; the refusal stands without it
+        pass
+    return (
+        f"another `arc pgdb migrate` has held the migration lock for the {waited:g} s this one waited "
+        f"({MIGRATION_LOCK_WAIT_KEY}; 0 waits for ever).{holder}"
+    )
+
+
 @contextlib.asynccontextmanager
-async def migration_lock(conn: Any, *, poll_interval: float = 1.0):
+async def migration_lock(conn: Any, *, poll_interval: float = 1.0, wait_seconds: float | None = None):
     """Serializes concurrent `arc pgdb migrate` runs against the same
     database — two replicas deploying at once must not both diff-and-apply
     DDL concurrently. Uses Postgres's own session-level advisory lock
@@ -210,11 +271,16 @@ async def migration_lock(conn: Any, *, poll_interval: float = 1.0):
     MUST use this as a context manager (`async with migration_lock(conn):`)
     so that release always runs, including when the protected code raises.
     """
+    if wait_seconds is None:
+        wait_seconds = _migration_lock_wait_seconds()
+    waited_from = time.monotonic()
     announced = False
     while True:
         acquired = await conn.fetchval("SELECT pg_try_advisory_lock($1)", MIGRATE_LOCK_KEY)
         if acquired:
             break
+        if wait_seconds and time.monotonic() - waited_from >= wait_seconds:
+            raise MigrationError(await _describe_stuck_lock(conn, wait_seconds))
         if not announced:
             _logger.info(
                 "another `arc pgdb migrate` is already running against this "
@@ -2074,16 +2140,41 @@ async def _build_plan(
         if any(op.kind == "create_table" and op.table == schema.table for op in table_ops):
             will_exist.add(schema.table)
 
+        # Fields marked audit_ignore / audit_hide: the table's own, then those its patches add.
+        patch_fields = [f for p in patches if p.table == schema.table for f in p.fields if f.is_column()]
+        audit_ignore = schema.audit_ignore + tuple(f.name for f in patch_fields if f.audit_ignore)
+        audit_hide = schema.audit_hide + tuple(f.name for f in patch_fields if f.audit_hide)
+        if not schema.audit and any(f.audit_ignore or f.audit_hide for f in patch_fields):
+            plan.warnings.append(
+                f"{schema.table}: a patch marks {', '.join(f.name for f in patch_fields if f.audit_ignore or f.audit_hide)} "
+                f'audit_ignore/audit_hide, but the table has no "audit": true, so that does nothing.'
+            )
         if schema.audit:
+            # Re-attached on every plan (upkeep, like the rest of the audit machinery), with the fields' audit
+            # options as the trigger's arguments. When the live trigger was attached with OTHER options, the
+            # same op is a real change, shown for review: "Apply" on a file whose only edit is an audit
+            # option must not look like "nothing to do".
+            live_args = (
+                await introspect.trigger_args(conn, schema.table, f"arc_audit_{schema.plugin}")
+                if not skipped and table_exists_now
+                else None
+            )
+            options_changed = live_args is not None and live_args != ddl.audit_trigger_args(
+                audit_ignore, audit_hide
+            )
             plan.ops.append(
                 Op(
                     kind="ensure_index",
                     table=schema.table,
                     plugin=schema.plugin,
-                    description=f"{schema.table}: attach audit trigger",
-                    sql=ddl.audit_attach_sql(schema.table, schema.plugin),
+                    description=(
+                        f"{schema.table}: update audit options ({_audit_options_text(audit_ignore, audit_hide)})"
+                        if options_changed
+                        else f"{schema.table}: attach audit trigger"
+                    ),
+                    sql=ddl.audit_attach_sql(schema.table, schema.plugin, audit_ignore, audit_hide),
                     destructive=False,
-                    maintenance=True,
+                    maintenance=not options_changed,
                 )
             )
         elif not skipped and table_exists_now:
@@ -2206,19 +2297,22 @@ async def apply_plan(
         await conn.execute("SET LOCAL statement_timeout = 0")
         await conn.execute("SET LOCAL idle_in_transaction_session_timeout = 0")
         await conn.execute(f"SET LOCAL lock_timeout = '{MIGRATION_LOCK_TIMEOUT}'")
+        # The same for this side's own limit: every statement of the migration
+        # passes the long per-call timeout (LONG_STATEMENT_TIMEOUT_SECONDS).
+        long = LONG_STATEMENT_TIMEOUT_SECONDS
         for op in plan.ops:
             if id(op) in deferred_ids:
                 continue
             for stmt in op.sql:
-                await conn.execute(stmt)
+                await conn.execute(stmt, timeout=long)
         for stmt in registry_upsert_sql(plan.schemas, plan.ref_targets, skip=plan.shared_skip):
-            await conn.execute(stmt)
+            await conn.execute(stmt, timeout=long)
         for stmt in unique_together_upsert_sql(plan.schemas):
-            await conn.execute(stmt)
+            await conn.execute(stmt, timeout=long)
         for stmt in index_registry_upsert_sql(plan.schemas):
-            await conn.execute(stmt)
+            await conn.execute(stmt, timeout=long)
         for stmt in patch_history_sql(plan.ops, reference):
-            await conn.execute(stmt)
+            await conn.execute(stmt, timeout=long)
     if deferred:
         await _build_indexes_concurrently(conn, deferred)
 
@@ -2235,7 +2329,7 @@ async def _build_indexes_concurrently(conn: Any, ops: list[Op]) -> None:
                 stmt = stmt.replace("DROP INDEX IF EXISTS", "DROP INDEX CONCURRENTLY IF EXISTS", 1)
                 stmt = stmt.replace("CREATE INDEX ", "CREATE INDEX CONCURRENTLY ", 1)
                 try:
-                    await conn.execute(stmt)
+                    await conn.execute(stmt, timeout=LONG_STATEMENT_TIMEOUT_SECONDS)
                 except asyncpg.PostgresError as exc:
                     raise MigrationError(
                         f"the schema changes were applied, but building an index concurrently failed "

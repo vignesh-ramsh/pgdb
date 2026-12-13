@@ -101,6 +101,8 @@ class FieldSpec(Struct, forbid_unknown_fields=True):
     target: str | None = None
     target_field: str | None = None
     group: str | None = None  # UI-only Row Editor section hint — see Field.group (pgdb.fields)
+    audit_ignore: bool = False  # audit trail options — see Field.audit_ignore / audit_hide (pgdb.fields)
+    audit_hide: bool = False
 
 
 class SchemaFileSpec(Struct, forbid_unknown_fields=True):

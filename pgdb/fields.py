@@ -155,6 +155,15 @@ class Field:
     # the same gap already named at §3.2/§7.1). None means
     # "ungrouped" — a schema that never sets this renders
     # exactly as before, one flat list, no section headers.
+    # Audit trail (only on a table with "audit": true, pgdb.model checks), columns only. The audit trail stores
+    # just the fields an UPDATE really changed, each with its value before and after:
+    #   audit_ignore — never recorded, not even when the row changes in another field too; an UPDATE that
+    #                  changes nothing else writes no history row at all (e.g. a last_login_at on every sign-in).
+    #   audit_hide   — a change is recorded but never the value: always "****" before and after, so the history
+    #                  says THAT a password hash changed without ever holding it.
+    # The table's audit trigger gets them as its arguments (pgdb.ddl.audit_attach_sql).
+    audit_ignore: bool = False
+    audit_hide: bool = False
     target: str | None = None  # REFERENCE / TABLE only — table this points to
     target_field: str | None = None  # REFERENCE only — which field on `target` this
     # points at. None = the implicit PK ("id") — the
@@ -234,6 +243,8 @@ def parse_field(raw: dict, *, table: str, index: int) -> Field:
     unique = bool(raw.get("unique", False))
     primary_key = bool(raw.get("primary_key", False))
     list_in_view = bool(raw.get("list", True))
+    audit_ignore = bool(raw.get("audit_ignore", False))
+    audit_hide = bool(raw.get("audit_hide", False))
     group = raw.get("group")
     if group is not None and (not isinstance(group, str) or not group.strip()):
         raise FieldError(f"{where}: 'group', when given, must be a non-empty string.")
@@ -245,6 +256,11 @@ def parse_field(raw: dict, *, table: str, index: int) -> Field:
     target = raw.get("target")
     target_field = raw.get("target_field")
 
+    if (audit_ignore or audit_hide) and ftype == "TABLE":
+        raise FieldError(
+            f"{where}: 'audit_ignore' / 'audit_hide' apply to a column; a TABLE field is a child table "
+            f"(set them on the child table's own fields)."
+        )
     if primary_key and ftype != "UUID":
         raise FieldError(f"{where}: 'primary_key' is only valid for type UUID (got {ftype}).")
     if ftype == "DECIMAL":
@@ -315,6 +331,8 @@ def parse_field(raw: dict, *, table: str, index: int) -> Field:
         target_field=target_field,
         list=list_in_view,
         group=group,
+        audit_ignore=audit_ignore,
+        audit_hide=audit_hide,
     )
 
 

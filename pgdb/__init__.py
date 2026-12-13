@@ -22,7 +22,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
+import re
+import sys
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any, Callable
 from uuid import UUID
@@ -59,6 +63,20 @@ STATEMENT_TIMEOUT_MS_KEY = "pgdb_statement_timeout_ms"
 POOL_ACQUIRE_TIMEOUT_MS_KEY = "pgdb_pool_acquire_timeout_ms"
 IDLE_IN_TRANSACTION_TIMEOUT_MS_KEY = "pgdb_idle_in_transaction_timeout_ms"
 TIMEOUTS_PER_CHECKOUT_KEY = "pgdb_timeouts_per_checkout"
+CLIENT_QUERY_TIMEOUT_MS_KEY = "pgdb_client_query_timeout_ms"
+CONNECT_TIMEOUT_MS_KEY = "pgdb_connect_timeout_ms"
+
+#: When pgdb_client_query_timeout_ms is unset, this process gives up on a query this long after PostgreSQL's
+#: own statement timeout would have stopped it: long enough that PostgreSQL's limit (the clearer error, and the
+#: one that also frees the server's side) always fires first while PostgreSQL is answering at all.
+_CLIENT_LIMIT_MARGIN_MS = 5_000
+
+#: PostgreSQL keeps at most 63 bytes of application_name.
+_APPLICATION_NAME_MAX = 63
+#: A word of an `arc` command line that may go into application_name: a plain lower-case command name. Anything
+#: else (a path, a DSN, a value, an email address) stops the label there, so no argument reaches
+#: pg_stat_activity, which every user of the database can read.
+_COMMAND_WORD = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 
 _logger = logging.getLogger("pgdb")
 
@@ -74,6 +92,71 @@ class PoolExhausted(TimeoutError):
 
     http_status = 503
     retry_after = 2
+
+
+#: Retry-After, in seconds, for a request that failed because the database could not be reached. Longer than
+#: PoolExhausted's: a restart or a failover takes seconds, a busy pool frees up in a moment.
+UNAVAILABLE_RETRY_AFTER_SECONDS = 5
+_UNAVAILABLE_DETAIL = "a service this server depends on is not answering — retry shortly"
+
+#: Errors that mean the DATABASE could not be reached or went away, whichever query raised them: SQLSTATE
+#: class 08 (connection exception, which includes asyncpg's "connection was closed in the middle of
+#: operation") and the three "the server is going away / not ready" codes (57P01 admin shutdown, 57P02 crash
+#: shutdown, 57P03 cannot connect now: starting up or shutting down).
+_UNAVAILABLE_ERRORS = (
+    asyncpg.PostgresConnectionError,
+    asyncpg.AdminShutdownError,
+    asyncpg.CrashShutdownError,
+    asyncpg.CannotConnectNowError,
+)
+
+
+def _raised_by_asyncpg(exc: BaseException) -> bool:
+    """Was `exc` raised inside asyncpg itself (its innermost frame), not by the caller's own code that happened to
+    run while holding a connection? Tells asyncpg's own query timeout (a bare TimeoutError raised in
+    asyncpg.protocol) from a caller's `asyncio.timeout()` (raised in asyncio), and a lost database socket from a
+    refused connection to some other service."""
+    tb = exc.__traceback__
+    if tb is None:
+        return False
+    while tb.tb_next is not None:
+        tb = tb.tb_next
+    return str(tb.tb_frame.f_globals.get("__name__", "")).startswith("asyncpg")
+
+
+def _database_unavailable(exc: BaseException, *, connecting: bool) -> bool:
+    """Is `exc` the database being unreachable (stopped, restarting, crashed, frozen, cut off) rather than a fault
+    in the request or the code? `connecting`: raised while getting a connection from the pool, where the only
+    thing that can fail is reaching the server, so any OS-level error counts (refused, reset, unreachable host,
+    name not found) and asyncpg's "pool is closing" (this process is shutting down). Not counted either way:
+    a wrong password or database name (a configuration fault, which a retry does not cure), PostgreSQL's own
+    statement timeout (a slow query), and every error about the SQL itself."""
+    if isinstance(exc, _UNAVAILABLE_ERRORS):
+        return True
+    if connecting:
+        return isinstance(exc, OSError) or (isinstance(exc, asyncpg.InterfaceError) and "pool is closing" in str(exc))
+    # While a connection is held, OSError (and TimeoutError, one of them) counts only from asyncpg itself: the
+    # caller's code may be reading a file or calling another service with the connection in hand.
+    return isinstance(exc, (TimeoutError, ConnectionError)) and _raised_by_asyncpg(exc)
+
+
+def _mark_unavailable(exc: BaseException, *, client_query_timeout: float | None = None) -> None:
+    """Marks `exc` IN PLACE (`http_status = 503`, `retry_after`, `http_detail`) rather than replacing it, so
+    every `except ConnectionRefusedError` / `except OSError` / `except asyncpg.PostgresError` already written
+    keeps catching exactly what it caught before. The gateway reads these three attributes off any exception
+    and answers 503 with Retry-After instead of a 500 (it does not know about PostgreSQL). asyncpg's own query
+    timeout is a bare TimeoutError with no message; it is given one, so a log line says what happened."""
+    if getattr(exc, "http_status", None) is not None:
+        return
+    if isinstance(exc, TimeoutError) and not exc.args and client_query_timeout:
+        exc.args = (
+            f"PostgreSQL did not answer within {client_query_timeout:g}s ({CLIENT_QUERY_TIMEOUT_MS_KEY}): "
+            "the server is frozen or cut off",
+        )
+    exc.http_status = 503  # type: ignore[attr-defined]
+    exc.retry_after = UNAVAILABLE_RETRY_AFTER_SECONDS  # type: ignore[attr-defined]
+    exc.http_detail = _UNAVAILABLE_DETAIL  # type: ignore[attr-defined]
+
 
 # Only the fields the DB (or the CRUD helpers themselves) always supplies a
 # correct value for get silently stripped from a caller's insert()/update()
@@ -125,6 +208,51 @@ def _chunk_rows(rows: list, params_per_row: int) -> list[list]:
     return [rows[i : i + chunk_size] for i in range(0, len(rows), chunk_size)]
 
 
+def _process_label(role: str | None, argv: list[str]) -> str:
+    """What kind of ARC process this is, for application_name: its role when `arc deploy` or `arc run` gave
+    it one (gateway-worker, lineup-worker, ...); otherwise the `arc` command it is running, at most two plain
+    command words (`cli pgdb migrate`); otherwise the program's own name."""
+    if role:
+        return role
+    program = os.path.basename(argv[0]) if argv and argv[0] else ""
+    if program == "__main__.py":  # python -m <module>: the module's name
+        program = os.path.basename(os.path.dirname(argv[0]))
+    program = program.removesuffix(".exe")
+    if not program or program.startswith("-"):  # python -c ..., or an interactive interpreter
+        return "python"
+    if program == "arc":
+        words: list[str] = []
+        for word in argv[1:3]:
+            if not _COMMAND_WORD.fullmatch(word):
+                break
+            words.append(word)
+        return " ".join(["cli", *words])
+    return re.sub(r"[^A-Za-z0-9._-]", "", program)[:32] or "python"
+
+
+def application_name(role: str | None, argv: list[str] | None = None, pid: int | None = None) -> str:
+    """`arc <what this process is> <pid>`, e.g. `arc gateway-worker 4123` or `arc cli pgdb migrate 5120`: what
+    pg_stat_activity shows for every connection this process opens, so a long or stuck one can be traced to
+    the process holding it. Kept to PostgreSQL's 63 bytes with the pid intact."""
+    pid = os.getpid() if pid is None else pid
+    label = _process_label(role, sys.argv if argv is None else argv)
+    room = _APPLICATION_NAME_MAX - len("arc ") - len(f" {pid}")
+    return f"arc {label[:room].rstrip()} {pid}"
+
+
+def _dsn_names_application(dsn: str) -> bool:
+    """True when the operator's own DSN already sets application_name (`...?application_name=billing`): theirs wins."""
+    try:
+        return "application_name" in urllib.parse.parse_qs(urllib.parse.urlsplit(dsn).query)
+    except ValueError:
+        return False
+
+
+def _sql_string(value: str) -> str:
+    """A SQL string literal (standard_conforming_strings, on since PostgreSQL 9.1)."""
+    return "'" + value.replace("'", "''") + "'"
+
+
 class PgDbProvider:
     """Thin asyncpg wrapper: a pool, the schema/migration system
     (register_model/plan/migrate), and the small set of CRUD primitives
@@ -143,6 +271,8 @@ class PgDbProvider:
         pool_acquire_timeout_ms: int = 10_000,
         idle_in_transaction_timeout_ms: int = 60_000,
         timeouts_per_checkout: bool = False,
+        client_query_timeout_ms: int | None = None,
+        connect_timeout_ms: int = 10_000,
         role: str | None = None,
         plan: "sizing.ConnectionPlan | None" = None,
         size_source: str = "setting pgdb_pool_max_size",
@@ -164,6 +294,11 @@ class PgDbProvider:
         self.pool_acquire_timeout_ms = pool_acquire_timeout_ms
         self.idle_in_transaction_timeout_ms = idle_in_transaction_timeout_ms
         self.timeouts_per_checkout = timeouts_per_checkout
+        # None = derived from statement_timeout_ms (client_query_timeout()); 0 = off.
+        self.client_query_timeout_ms = client_query_timeout_ms
+        self.connect_timeout_ms = connect_timeout_ms
+        #: The session time zone every connection uses, fixed when the pool opens (arc_server_timezone).
+        self._session_timezone: str | None = None
         self._pool: asyncpg.Pool | None = None
         self._schemas: list[TableSchema] = []
         self._by_table: dict[str, TableSchema] = {}
@@ -481,16 +616,36 @@ class PgDbProvider:
         not stdlib json — set_type_codec wants str, so encode()'s bytes
         are decoded once here.
 
-        Also sets the session's own `TimeZone` to arc.tz.server_timezone()
-        (arc_server_timezone setting, default UTC) on every connection.
-        This is what makes DATETIME (TIMESTAMPTZ) columns read/write in
-        the configured zone rather than whatever the server process's own
-        environment happens to default to: TIMESTAMPTZ always stores a
-        real UTC instant internally (that part Postgres never changes),
-        but converts to/from that instant using the SESSION's timezone on
-        every read and write — so setting it once per connection, here,
-        is the one place this needs to happen; nothing downstream (relay,
-        the Query Engine, a business plugin) has to do its own UTC math.
+        Also gives every connection the session `TimeZone`
+        arc.tz.server_timezone() names (arc_server_timezone setting, default
+        UTC), read once, here. That is what makes DATETIME (TIMESTAMPTZ)
+        values that pass through SQL as text (a literal such as
+        '2026-01-01 10:00', ::date, to_char) and the `today` column defaults
+        (CURRENT_DATE, date_trunc('day', now()), pgdb.ddl.default_sql) follow
+        the configured zone rather than the database server's own
+        `timezone`: TIMESTAMPTZ always stores a real UTC instant, but
+        converts to and from text with the SESSION's zone. It is a STARTUP
+        setting (_startup_settings()), like the two timeouts below, and not
+        a SET in the pool's `init=` hook as it once was: asyncpg resets
+        every connection with RESET ALL when it goes back to the pool, so a
+        zone set in `init=` held for the connection's first checkout only
+        and every later one used the server's zone (measured: on one
+        connection, checkout 1 reported UTC and checkouts 2 and 3 the
+        server's Asia/Kolkata, so 22:00 UTC became the next day's date).
+
+        Every connection is also named in pg_stat_activity
+        (`application_name`, see application_name()), unless the DSN names
+        it already.
+
+        Also bounds two waits on this side of the connection, for when
+        PostgreSQL cannot answer at all (a frozen server, a network that
+        silently drops packets), which no server-side setting can cover:
+        each query (asyncpg's `command_timeout`, client_query_timeout(),
+        by default 5 s more than the statement timeout) and opening a
+        connection (pgdb_connect_timeout_ms, default 10 s instead of
+        asyncpg's 60 s). Code that runs a longer query on purpose passes
+        `timeout=` to that call, as the migration code does
+        (migrate.LONG_STATEMENT_TIMEOUT_SECONDS).
 
         Also applies `statement_timeout` (pgdb_statement_timeout_ms,
         default 30s) so one runaway query can't hold a connection (and
@@ -515,15 +670,13 @@ class PgDbProvider:
             await conn.set_type_codec(
                 "json", encoder=_encode_json, decoder=arc.codec.decode, schema="pg_catalog"
             )
-            await conn.execute(
-                "SELECT set_config('TimeZone', $1, false)", str(arc.tz.server_timezone())
-            )
-            # statement_timeout/idle_in_transaction_session_timeout are
-            # DELIBERATELY NOT set here with SET: a SET made in this
-            # callback is undone by asyncpg's reset when the connection
-            # goes back to the pool. They are the connection's startup
-            # settings instead (_startup_settings(), passed to
-            # create_pool below) — see acquire()'s docstring.
+            # TimeZone, statement_timeout and idle_in_transaction_session_timeout
+            # are DELIBERATELY NOT set here with SET: a SET made in this
+            # callback is undone by asyncpg's reset (RESET ALL) when the
+            # connection goes back to the pool, so it would hold for the first
+            # checkout only. They are the connection's startup settings instead
+            # (_startup_settings(), passed to create_pool below) — see open()'s
+            # and acquire()'s docstrings.
             # ALWAYS registered now, not just when slow_query_threshold_ms
             # is set - arc.tracing's DB-query spans piggyback on this same
             # hook (the one place every query funnels through regardless
@@ -537,23 +690,48 @@ class PgDbProvider:
 
         if self._pool is None:
             await self._fit_pool_to_server()
+            self._session_timezone = str(arc.tz.server_timezone())
             self._pool = await asyncpg.create_pool(
                 self.dsn,
                 min_size=self.min_size,
                 max_size=self.max_size,
                 init=_init_connection,
                 server_settings=self._startup_settings() or None,
+                command_timeout=self.client_query_timeout(),
+                timeout=self.connect_timeout(),
             )
 
+    def client_query_timeout(self) -> float | None:
+        """Seconds this process waits for the answer to any one query before giving up on its own
+        (asyncpg's `command_timeout`), or None for no limit. pgdb_client_query_timeout_ms unset (the
+        default): the statement timeout plus _CLIENT_LIMIT_MARGIN_MS, so while PostgreSQL answers at
+        all its own limit fires first, and this one only when it cannot (frozen, unreachable); no limit
+        when the statement timeout is off, since a query may then run for as long as it likes. 0 turns
+        it off. A call that passes its own `timeout=` uses that instead."""
+        ms = self.client_query_timeout_ms
+        if ms is None:
+            ms = self.statement_timeout_ms + _CLIENT_LIMIT_MARGIN_MS if self.statement_timeout_ms > 0 else 0
+        return ms / 1000 if ms > 0 else None
+
+    def connect_timeout(self) -> float | None:
+        """Seconds opening one connection may take (pgdb_connect_timeout_ms), or None for no limit."""
+        return self.connect_timeout_ms / 1000 if self.connect_timeout_ms > 0 else None
+
     def _startup_settings(self) -> dict[str, str]:
-        """The two timeouts as connection STARTUP settings (asyncpg `server_settings`), unless
-        `pgdb_timeouts_per_checkout` asks for them to be sent on every checkout instead. A value of
-        0 leaves that timeout to the server's own default. Startup settings are the connection's
-        defaults, so asyncpg's reset on release puts them back after a caller has changed them,
-        and they cost no round trip at all per checkout."""
-        if self.timeouts_per_checkout:
-            return {}
+        """The connection's STARTUP settings (asyncpg `server_settings`): the session time zone and the
+        two timeouts, unless `pgdb_timeouts_per_checkout` asks for those three to be sent on every
+        checkout instead, and always application_name (PgBouncer passes it through: it is one of the
+        parameters it tracks), unless the DSN names one. A timeout of 0 leaves that timeout to the
+        server's own default. Startup settings are the connection's defaults, so asyncpg's reset on
+        release puts them back after a caller has changed them, and they cost no round trip at all per
+        checkout."""
         settings: dict[str, str] = {}
+        if not _dsn_names_application(self.dsn):
+            settings["application_name"] = application_name(self.role)
+        if self.timeouts_per_checkout:
+            return settings
+        if self._session_timezone:
+            settings["TimeZone"] = self._session_timezone
         if self.statement_timeout_ms > 0:
             settings["statement_timeout"] = str(int(self.statement_timeout_ms))
         if self.idle_in_transaction_timeout_ms > 0:
@@ -705,13 +883,14 @@ class PgDbProvider:
         acquire). Startup settings fix it too, for free: they are the
         connection's defaults, so they survive asyncpg's reset on release,
         and a caller that changes one with SET gets the configured value
-        back at the next checkout. test_pgdb_checkout_timeouts.py and
-        test_failure_mode_query_layer.py pin all of this.
+        back at the next checkout. The session time zone is a startup
+        setting for the same reason (open()). tests/test_connection_settings.py
+        pins all of this.
 
         Behind a pooler that refuses startup settings (PgBouncer in
         transaction mode, unless it lists them in ignore_startup_parameters)
-        set `pgdb_timeouts_per_checkout`: both are then sent with every
-        checkout in ONE statement (one round trip)."""
+        set `pgdb_timeouts_per_checkout`: both, and the time zone, are then
+        sent with every checkout in ONE statement (one round trip)."""
         if self._pool is None:
             raise RuntimeError(
                 "pgdb pool is not open — call `await arc.pgdb.open()` "
@@ -733,6 +912,13 @@ class PgDbProvider:
                 + (", PostgreSQL refused another connection: it is at its limit" if isinstance(exc, asyncpg.TooManyConnectionsError) else "")
                 + ")"
             ) from exc
+        except Exception as exc:
+            # The pool had to open a connection and could not: PostgreSQL is down, restarting or out of
+            # reach. A 503 the caller can retry, not a 500 (see _mark_unavailable).
+            if _database_unavailable(exc, connecting=True):
+                _mark_unavailable(exc)
+            raise
+        caller_failed = False
         try:
             if self.timeouts_per_checkout:
                 # Only for a pooler that refuses startup settings (see acquire()). A plain `SET`
@@ -746,16 +932,45 @@ class PgDbProvider:
                     )
                     if value > 0
                 ]
+                if self._session_timezone:
+                    # A real IANA name (arc.tz checked it), quoted as a literal all the same.
+                    statements.append(f"SET TimeZone = {_sql_string(self._session_timezone)}")
                 if statements:
                     await conn.execute("; ".join(statements))
             yield conn
+        except Exception as exc:
+            # Whatever the caller ran on this connection: the server went away mid-query (stopped, crashed,
+            # restarted) or never answered (asyncpg's own query timeout, client_query_timeout()). Marked, then
+            # re-raised unchanged; anything else passes through untouched.
+            caller_failed = True
+            if _database_unavailable(exc, connecting=False):
+                _mark_unavailable(exc, client_query_timeout=self.client_query_timeout())
+            raise
+        except BaseException:  # cancelled (a handler deadline, a client gone, shutdown)
+            caller_failed = True
+            raise
         finally:
             # asyncpg's release() defaults its budget to the ACQUIRE timeout, so a short acquire timeout
             # (a busy pool answering fast with a 503 is the point of it) would also make the connection's
             # own cleanup fail with TimeoutError, i.e. a 500 for a request whose work had succeeded.
-            await self._pool.release(
-                conn, timeout=None if timeout is None else max(timeout, _RELEASE_TIMEOUT_SECONDS)
-            )
+            try:
+                await self._pool.release(
+                    conn, timeout=None if timeout is None else max(timeout, _RELEASE_TIMEOUT_SECONDS)
+                )
+            except Exception as release_exc:
+                # The cleanup after use failed: the server went away or stopped answering while the
+                # connection was being reset. asyncpg has already closed the connection and freed its slot,
+                # so nothing is left to undo. Raising here would REPLACE what happened in the caller's block:
+                # its own error (the one that says why, marked as above) or, when its work had finished (and
+                # committed), its success, turning a request that did what it was asked into a 500.
+                if caller_failed:
+                    _logger.debug("pgdb: connection closed after a failed cleanup (%r)", release_exc)
+                else:
+                    _logger.warning(
+                        "pgdb: a connection could not be cleaned up after use and was closed instead (%r); "
+                        "the work done on it was not affected",
+                        release_exc,
+                    )
 
     async def execute(self, query: str, *params: Any) -> str:
         async with self.acquire() as conn:
@@ -845,6 +1060,17 @@ class PgDbProvider:
             async with self.acquire() as c:
                 yield c
 
+    @staticmethod
+    async def _hard_delete(c: Any, query: str, *params: Any, by: str | None) -> str:
+        """A real DELETE (a "system": true table has no soft delete), run as `by`: a hard delete writes no
+        updated_by, so the table's audit trigger (pgdb.ddl) is told who is deleting through arc.audit_by, which
+        lasts for this transaction only. Without `by` it is the plain statement."""
+        if not by:
+            return await c.execute(query, *params)
+        async with c.transaction():
+            await c.execute("SELECT set_config('arc.audit_by', $1, true)", by)
+            return await c.execute(query, *params)
+
     # ------------------------------------------------------------------ #
     # CRUD primitives — enough to exercise real tables now, ahead of Relay.
     # Relay's future engine wraps these with hooks/RBAC/query bounds; it
@@ -923,14 +1149,14 @@ class PgDbProvider:
         error case: a system table simply IS the "always hard delete" table
         kind, same as `_trash`/`_field_registry`/`_patch_history` themselves
         would be if anything ever deleted from those. `_users`/`_access_keys`
-        still get an audit-trail row for the delete via their own
+        still get an audit-trail row ("deleted", by `deleted_by`) via their own
         `arc_audit_{plugin}` trigger (fires on DELETE too), same as any other
         audited table — only `_trash` recovery doesn't apply."""
         schema = self.schema(table)  # raises SchemaError with a clear message if unknown
         async with self._conn_or(conn) as c:
             try:
                 if schema.system:
-                    await c.execute(f'DELETE FROM "{table}" WHERE id = $1', id)
+                    await self._hard_delete(c, f'DELETE FROM "{table}" WHERE id = $1', id, by=deleted_by)
                 else:
                     # A real DELETE too, once the soft-delete UPDATE above
                     # sets _state=99 — the arc_soft_delete_to_trash trigger
@@ -1150,7 +1376,7 @@ class PgDbProvider:
         async with self._conn_or(conn) as c:
             try:
                 if schema.system:
-                    await c.execute(f'DELETE FROM "{table}" WHERE id = ANY($1::uuid[])', ids)
+                    await self._hard_delete(c, f'DELETE FROM "{table}" WHERE id = ANY($1::uuid[])', ids, by=deleted_by)
                 else:
                     # See soft_delete()'s own comment above — the same
                     # arc_soft_delete_to_trash trigger can raise a FK
@@ -1186,7 +1412,8 @@ class PgDbProvider:
         "always hard delete" exception. Returns the number of rows cleared."""
         schema = self.schema(table)  # raises SchemaError with a clear message if unknown
         if schema.system:
-            result = await self.execute(f'DELETE FROM "{table}"')
+            async with self.acquire() as c:
+                result = await self._hard_delete(c, f'DELETE FROM "{table}"', by=cleared_by)
         else:
             result = await self.execute(
                 f'UPDATE "{table}" SET _state = 99, updated_by = $1 WHERE _state IS DISTINCT FROM 99',
@@ -1330,6 +1557,7 @@ def register(kernel: Any) -> None:
         doc="The address of the PostgreSQL database ARC uses, written like "
         "`postgresql://user:password@host:5432/database`. It contains the password, so it is kept as a secret. "
         "ARC cannot start without it.",
+        applies="restart",
     )
     # Typed declare (§1 P0, Improvement Doc's own example key): get() below
     # now returns a real int, defaulting to 1/10 when unset, and a bad
@@ -1340,6 +1568,7 @@ def register(kernel: Any) -> None:
         type=int,
         default=1,
         doc="The fewest database connections one ARC process keeps open and ready.",
+        applies="restart",
     )
     kernel.settings.declare(
         POOL_MAX_SIZE_KEY,
@@ -1347,6 +1576,7 @@ def register(kernel: Any) -> None:
         default=10,
         doc="The most database connections one ARC process keeps open (the size of its connection pool). `arc "
         "deploy` may give each kind of process its own number.",
+        applies="restart",
     )
     kernel.settings.declare(
         budget.BUDGET_KEY,
@@ -1356,6 +1586,7 @@ def register(kernel: Any) -> None:
         "PostgreSQL: its `max_connections` minus the ones kept for administrators, and the limits of the role "
         "and the database. Set it yourself when those numbers are not the real limit, for example behind "
         "PgBouncer or on a managed database that hides them.",
+        applies="restart",
     )
     kernel.settings.declare(
         budget.RESERVE_KEY,
@@ -1370,6 +1601,7 @@ def register(kernel: Any) -> None:
         doc="A note written by `arc deploy`: how many database connections each kind of process may use, and the "
         "limit it was planned for. Do not edit it. To change the number for one kind of process, set "
         "`pgdb_pool_max_size_<role>`.",
+        applies="restart",
     )
     kernel.settings.declare(
         SLOW_QUERY_THRESHOLD_MS_KEY,
@@ -1377,6 +1609,7 @@ def register(kernel: Any) -> None:
         default=0,
         doc="Write a warning to the log for any database query that takes longer than this many milliseconds. 0 "
         "(the default) turns slow-query logging off.",
+        applies="restart",
     )
     kernel.settings.declare(
         STATEMENT_TIMEOUT_MS_KEY,
@@ -1384,6 +1617,7 @@ def register(kernel: Any) -> None:
         default=30_000,
         doc="The longest one database query may run, in milliseconds (default 30000, which is 30 seconds). "
         "PostgreSQL cancels a longer one. 0 turns the limit off.",
+        applies="restart",
     )
     kernel.settings.declare(
         POOL_ACQUIRE_TIMEOUT_MS_KEY,
@@ -1391,6 +1625,15 @@ def register(kernel: Any) -> None:
         default=10_000,
         doc="How long, in milliseconds, a request waits for a free database connection before giving up with an "
         "error (default 10000, which is 10 seconds). 0 means wait for ever.",
+        applies="restart",
+    )
+    kernel.settings.declare(
+        "pgdb_migration_lock_wait_seconds",
+        type=int,
+        default=900,
+        doc="How long `arc pgdb migrate` (and the admin schema pages) wait for another migrate that is already "
+        "running before giving up with an error that names it (default 900, which is 15 minutes). Without a limit "
+        "one stuck migrate keeps every other one waiting until someone ends it. 0 means wait for ever.",
     )
     kernel.settings.declare(
         IDLE_IN_TRANSACTION_TIMEOUT_MS_KEY,
@@ -1399,6 +1642,7 @@ def register(kernel: Any) -> None:
         doc="How long, in milliseconds, a database transaction may sit open doing nothing before PostgreSQL ends "
         "it (default 60000, which is 1 minute). It stops a stuck or forgotten transaction from holding a "
         "connection and locks for ever. 0 turns it off.",
+        applies="restart",
     )
     kernel.settings.declare(
         TIMEOUTS_PER_CHECKOUT_KEY,
@@ -1409,6 +1653,27 @@ def register(kernel: Any) -> None:
         "connection pooler that refuses such start-up settings (PgBouncer in transaction mode, unless it ignores "
         "them): both limits are then sent with every request, in one extra round trip. Takes effect the next "
         "time the server starts.",
+        applies="restart",
+    )
+    kernel.settings.declare(
+        CLIENT_QUERY_TIMEOUT_MS_KEY,
+        type=int,
+        default=None,
+        doc="How long, in milliseconds, ARC waits for the answer to one database query before giving up by itself, "
+        "even when PostgreSQL never answers (a frozen server, a network that silently drops packets), which "
+        "pgdb_statement_timeout_ms cannot cover. Unset (the default): 5 seconds more than "
+        "pgdb_statement_timeout_ms, so PostgreSQL's own limit stops a slow query first, and no limit when that one "
+        "is off. 0 turns it off. Code that runs a longer query on purpose passes its own `timeout=` to that call; "
+        "schema migrations already do. Takes effect the next time the server starts.",
+        applies="restart",
+    )
+    kernel.settings.declare(
+        CONNECT_TIMEOUT_MS_KEY,
+        type=int,
+        default=10_000,
+        doc="How long, in milliseconds, opening one new database connection may take before it fails (default "
+        "10000, which is 10 seconds). 0 means wait for ever. Takes effect the next time the server starts.",
+        applies="restart",
     )
 
     dsn = kernel.settings.get(DSN_KEY, reveal=True)
@@ -1435,6 +1700,14 @@ def register(kernel: Any) -> None:
     pool_acquire_timeout_ms = kernel.settings.get(POOL_ACQUIRE_TIMEOUT_MS_KEY)
     idle_in_transaction_timeout_ms = kernel.settings.get(IDLE_IN_TRANSACTION_TIMEOUT_MS_KEY)
     timeouts_per_checkout = kernel.settings.get(TIMEOUTS_PER_CHECKOUT_KEY)
+    client_query_timeout_ms = kernel.settings.get(CLIENT_QUERY_TIMEOUT_MS_KEY)
+    connect_timeout_ms = kernel.settings.get(CONNECT_TIMEOUT_MS_KEY)
+    for key, value in ((CLIENT_QUERY_TIMEOUT_MS_KEY, client_query_timeout_ms), (CONNECT_TIMEOUT_MS_KEY, connect_timeout_ms)):
+        if value is not None and value < 0:
+            raise RuntimeError(
+                f"'{key}' is {value}; it cannot be negative. Fix it with "
+                f"`arc settings set {key} <milliseconds>` (0 turns the limit off)."
+            )
 
     provider = PgDbProvider(
         kernel,
@@ -1446,6 +1719,8 @@ def register(kernel: Any) -> None:
         pool_acquire_timeout_ms=pool_acquire_timeout_ms,
         idle_in_transaction_timeout_ms=idle_in_transaction_timeout_ms,
         timeouts_per_checkout=timeouts_per_checkout,
+        client_query_timeout_ms=client_query_timeout_ms,
+        connect_timeout_ms=connect_timeout_ms,
         role=role,
         plan=plan,
         size_source=size_source,

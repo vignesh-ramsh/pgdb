@@ -156,6 +156,22 @@ async def trigger_exists(conn: Any, table: str, trigger: str) -> bool:
     return bool(row)
 
 
+async def trigger_args(conn: Any, table: str, trigger: str) -> list[str] | None:
+    """The arguments `trigger` on `table` was created with (`EXECUTE FUNCTION f('a', 'b')` → ['a', 'b']), or
+    None when the table has no such trigger."""
+    row = await conn.fetchrow(
+        "select g.tgnargs, g.tgargs from pg_trigger g join pg_class t on t.oid = g.tgrelid "
+        "join pg_namespace n on n.oid = t.relnamespace "
+        "where n.nspname = 'public' and t.relname = $1 and g.tgname = $2 and not g.tgisinternal",
+        table,
+        trigger,
+    )
+    if row is None:
+        return None
+    # tgargs: each argument followed by a NUL byte
+    return [a.decode() for a in bytes(row["tgargs"]).split(b"\x00")[: row["tgnargs"]]]
+
+
 async def single_column_constraints(
     conn: Any, table: str, columns: list[str], kind: str
 ) -> list[str]:
