@@ -513,26 +513,10 @@ def load_schema_file(path: Path, *, plugin: str) -> TableSchema:
         raw, path, known_columns={f.name for f in fields} | known_system_columns
     )
 
-    # Every normal (non-system, non-child) table must declare at least one
-    # business unique field of its own — a single column, OR a declared
-    # unique_together group (the natural key for the shape a single column
-    # can't express, e.g. one attendance row per employee per day). The
-    # auto-injected `id` doesn't count — it's a surrogate key for framework
-    # use (FKs, soft-delete/_trash bookkeeping), never meant to double as a
-    # table's real-world identity. System tables self-declare their own
-    # structure entirely (including whatever they use as a key) and child
-    # tables are identified by (parent, idx), not a key of their own — both
-    # exempt.
-    if not system and not child and not any(f.unique for f in fields) and not unique_together:
-        raise SchemaError(
-            f"{path}: table '{table}' declares no field with \"unique\": true "
-            f"and no 'unique_together' group. Every normal table needs at "
-            f"least one business-declared unique identity of its own — the "
-            f"framework's auto-generated 'id' doesn't count. Mark whichever "
-            f"field is this table's natural key (e.g. an employee_code, an "
-            f'order number, a slug) as "unique": true, or declare a '
-            f"'unique_together' group if the identity spans more than one field."
-        )
+    # A normal table is NOT required to declare a unique field of its own. Every row is identified by its
+    # auto-generated, never-reused `id` (UUID v7); a business identifier (an employee_code, an order number, a slug)
+    # is optional: add one with "unique": true, or a `unique_together` group, when people or other systems need to
+    # refer to rows by it, or when `match_on` upserts and imports should be guaranteed by the database.
 
     # A "system": true table gets no auto-injected id (system_fields is empty
     # above) — it must self-declare exactly one primary_key field, which pgdb.ddl
