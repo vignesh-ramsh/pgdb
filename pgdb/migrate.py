@@ -55,6 +55,7 @@ import logging
 import re
 import time
 import zlib
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from dataclasses import field as dc_field
 from pathlib import Path
@@ -332,11 +333,15 @@ def refuse_patches_on_own_tables(schemas: list[TableSchema], patches: list[Table
 # Ordering + relational resolution — schemas only; patches never create a
 # table or own a child, so they never participate in this.
 # ------------------------------------------------------------------------ #
-def _resolve_child_owners(
+def _resolve_child_parents(
     schemas: list[TableSchema], patches: list[TableSchema] | None = None
-) -> dict[str, TableSchema]:
-    """Every `child: true` schema must be targeted by exactly one TABLE
-    field somewhere. Returns {child_schema_stem: owning TableSchema}.
+) -> dict[str, list[str]]:
+    """Which tables each child schema belongs to: {child_schema_stem: sorted names of its parent tables}.
+
+    A parent table is one with a TABLE field that targets the child. A child table may have no parent at all (a
+    TABLE field can only point at a schema that exists, so the child is made first), one, or several; the only thing
+    refused is the SAME parent table pointing at it twice (two TABLE fields of one table, in its schema or its
+    patches), which would list the same rows under both.
 
     Also validates the REVERSE direction, which used to go entirely
     unchecked: a TABLE field's `target` must itself be a `child: true`
@@ -348,7 +353,7 @@ def _resolve_child_owners(
     plugin author who simply forgot `"child": true` on the target got a
     schema that parsed fine and a relationship that did nothing."""
     by_stem = {s.source_path.stem: s for s in schemas}
-    owners: dict[str, list[str]] = {}
+    links: dict[str, list[tuple[str, str]]] = {}  # child stem -> [(parent table, TABLE field name)]
     # A TABLE field in a PATCH gives the patched table a child table too.
     for s in [*schemas, *(patches or [])]:
         for f in s.child_fields():
@@ -369,29 +374,29 @@ def _resolve_child_owners(
                     f"use type REFERENCE instead if you meant a plain link, not "
                     f"ownership."
                 )
-            owners.setdefault(f.target, []).append(s.table)
+            links.setdefault(f.target, []).append((s.table, f.name))
 
     for child in schemas:
-        if not child.child:
-            continue
-        if child.child_fields():
+        if child.child and child.child_fields():
             raise MigrationError(
                 f"schema '{child.table}' is a child table but itself declares a "
                 f"TABLE field — nested child tables aren't supported yet."
             )
-        claimants = owners.get(child.source_path.stem, [])
-        if not claimants:
-            raise MigrationError(
-                f"schema '{child.table}' has \"child\": true but no other schema's "
-                f"TABLE field targets it — a child table must be owned by exactly "
-                f"one parent."
-            )
-        if len(claimants) > 1:
-            raise MigrationError(
-                f"schema '{child.table}' is targeted by more than one TABLE field "
-                f"({claimants}) — a child table can only have one owner."
-            )
-    return {stem: by_stem[stem] for stem in by_stem if by_stem[stem].child}
+    for stem, claims in links.items():
+        first: dict[str, str] = {}
+        for table, field_name in claims:
+            if table in first:
+                raise MigrationError(
+                    f"table '{table}' has two Child table fields ('{first[table]}' and '{field_name}') that both "
+                    f"point at '{stem}' — a parent table can own a child table only once. Remove one of them. "
+                    f"(Another table may point at it too: a child table can have several parents.)"
+                )
+            first[table] = field_name
+    return {
+        stem: sorted({table for table, _ in links.get(stem, [])})
+        for stem, child in by_stem.items()
+        if child.child
+    }
 
 
 def prune_unresolved_patch_children(
@@ -693,17 +698,18 @@ def _order_and_link(
     ref_targets: dict[str, str],
     ref_columns: dict[tuple[str, str], "ddl.RefColumn"] | None = None,
     patches: list[TableSchema] | None = None,
-) -> tuple[list[TableSchema], dict[str, str], set[tuple[str, str]]]:
+) -> tuple[list[TableSchema], dict[str, list[str]], set[tuple[str, str]]]:
     """Returns (ordered schemas — parents before children, each bucket
     itself ordered by REFERENCE dependency via order_for_create so a fresh
-    CREATE TABLE never references a target that doesn't exist yet; parent_of
-    map "child table" -> "parent table")."""
+    CREATE TABLE never references a target that doesn't exist yet; parents_of
+    map "child table" -> its parent tables, sorted: none, one or several)."""
     by_stem = {s.source_path.stem: s for s in schemas}
-    parent_of: dict[str, str] = {}
+    parents_of: dict[str, list[str]] = {}
     for s in [*schemas, *(patches or [])]:
         for f in s.child_fields():
             child_schema = by_stem[f.target]
-            parent_of[child_schema.table] = s.table
+            parents_of.setdefault(child_schema.table, []).append(s.table)
+    parents_of = {child: sorted(set(names)) for child, names in parents_of.items()}
 
     parents = [s for s in schemas if not s.child]
     children = [s for s in schemas if s.child]
@@ -717,7 +723,7 @@ def _order_and_link(
         parents = [by_table[t] for t in order_for_create([s.table for s in parents], ref_columns)]
         children = [by_table[t] for t in order_for_create([s.table for s in children], ref_columns)]
 
-    return [*parents, *children], parent_of, deferred
+    return [*parents, *children], parents_of, deferred
 
 
 # ------------------------------------------------------------------------ #
@@ -1218,6 +1224,96 @@ def check_declaration_clashes(schemas: list[TableSchema], patches: list[TableSch
 
 
 # ------------------------------------------------------------------------ #
+# A child table's link to its parent tables
+# ------------------------------------------------------------------------ #
+async def _diff_parent_link(
+    conn: Any, schema: TableSchema, parents: list[str], *, new_table: bool
+) -> list[Op]:
+    """What keeps a child table's `parent` column pointing at a real row, made to match `parents` (the parent
+    tables that exist): exactly one -> a foreign key, as it always was; none or several -> arc_child_parent_guard on
+    the child and arc_child_cascade on each parent (a column can't be a foreign key to two tables).
+
+    A new table with one parent already got its foreign key inside CREATE TABLE. Any other case is compared with
+    what the database has: the same ops are not planned twice, and a parent added or removed later changes the link
+    in place. Rows are never touched; a change the existing rows would break (some of them belong to a parent that
+    is no longer linked, and a foreign key to the one left is wanted) is refused, naming the count."""
+    child = schema.table
+    parents = sorted(parents)
+    base = {"table": child, "plugin": schema.plugin}
+    if new_table:
+        if len(parents) == 1:
+            return []
+        return [
+            Op(
+                kind="add_foreign_key",
+                description=_link_description(child, parents),
+                sql=ddl.child_link_sql(child, parents),
+                **base,
+            )
+        ]
+
+    keys = await introspect.parent_foreign_keys(conn, child)
+    live_guard = await introspect.trigger_args(conn, child, ddl.CHILD_GUARD_TRIGGER)  # None: no such trigger
+    old_parents = sorted(live_guard or [])
+    ops: list[Op] = []
+
+    if len(parents) == 1:
+        want = parents[0]
+        if [k["table"] for k in keys] == [want] and live_guard is None:
+            return []
+        if await introspect.table_exists(conn, want):
+            stray = await conn.fetchval(
+                f'SELECT count(*) FROM "{child}" c WHERE NOT EXISTS (SELECT 1 FROM "{want}" p WHERE p.id = c.parent)'
+            )
+        else:  # created empty in this same plan: every row the child holds belongs to some other table
+            stray = await conn.fetchval(f'SELECT count(*) FROM "{child}"')
+        if stray:
+            raise MigrationError(
+                f"child table '{child}' is now linked to '{want}' only, but {stray} of its rows belong to another "
+                f"table. Delete those rows (or keep the Child table field that points at '{child}' in the other "
+                f"table) first."
+            )
+        sql = [f'ALTER TABLE "{child}" DROP CONSTRAINT IF EXISTS "{k["name"]}"' for k in keys]
+        sql += ddl.child_unlink_sql(child, old_parents)
+        sql += ddl.child_foreign_key_sql(child, want)
+        ops.append(
+            Op(kind="add_foreign_key", description=f"{child}: link to {want} (foreign key)", sql=sql, **base)
+        )
+        return ops
+
+    # none, or several parents: no foreign key, the triggers
+    if not keys and live_guard is not None and old_parents == parents:
+        # Up to date unless a parent lost its cascade trigger (dropped by hand): put those back, silently, like the
+        # rest of the trigger upkeep. Nothing to do otherwise: no trigger is dropped and made again on every migrate.
+        cascade = ddl.child_cascade_trigger(child)
+        missing = [p for p in parents if not await introspect.trigger_exists(conn, p, cascade)]
+        if not missing:
+            return []
+        return [
+            Op(
+                kind="add_foreign_key",
+                description=f"{child}: attach parent link triggers",
+                sql=ddl.child_link_sql(child, parents),
+                maintenance=True,
+                **base,
+            )
+        ]
+    sql = [f'ALTER TABLE "{child}" DROP CONSTRAINT IF EXISTS "{k["name"]}"' for k in keys]
+    sql += ddl.child_link_sql(child, parents, previous=old_parents)
+    ops.append(
+        Op(kind="add_foreign_key", description=_link_description(child, parents), sql=sql, **base)
+    )
+    return ops
+
+
+def _link_description(child: str, parents: list[str]) -> str:
+    """What the plan says about a child table linked by triggers (none, or several parents)."""
+    if not parents:
+        return f"{child}: no parent table yet (it can hold rows once a table has a Child table field for it)"
+    return f"{child}: link to {', '.join(parents)} (kept by triggers)"
+
+
+# ------------------------------------------------------------------------ #
 # Diffing one table (schema OR patch — see module docstring)
 # ------------------------------------------------------------------------ #
 async def _diff_table(
@@ -1226,7 +1322,7 @@ async def _diff_table(
     *,
     ref_targets: dict[str, str],
     ref_columns: dict[tuple[str, str], "ddl.RefColumn"],
-    parent_table: str | None,
+    parent_tables: Sequence[str] = (),
     will_exist: frozenset[str] = frozenset(),
     deferred_refs: frozenset[str] = frozenset(),
     shared_declarers: dict[tuple[str, str], list[str]] | None = None,
@@ -1262,7 +1358,7 @@ async def _diff_table(
             )
         await _diff_indexes(conn, schema, new_table=True)  # raises on a database-wide key clash
         stmts = ddl.create_table_sql(
-            schema, parent_table=parent_table, ref_columns=ref_columns, deferred_refs=deferred_refs
+            schema, parent_tables=parent_tables, ref_columns=ref_columns, deferred_refs=deferred_refs
         )
         return (
             [
@@ -2036,7 +2132,7 @@ async def _build_plan(
     patches, child_warnings = prune_unresolved_patch_children(schemas, patches)
     plan.warnings.extend(child_warnings)
     plan.warnings.extend(w for decl in [*schemas, *patches] for w in decl.warnings)
-    _resolve_child_owners(schemas, patches)  # validates ownership; raises MigrationError on violation
+    _resolve_child_parents(schemas, patches)  # validates the TABLE fields; raises MigrationError on violation
     refuse_patches_on_own_tables(schemas, patches)  # a plugin never patches a table it owns
     check_declaration_clashes(schemas, patches)  # one id/name/index key = one file
     shared_declarers: dict[tuple[str, str], list[str]] = {}
@@ -2050,7 +2146,7 @@ async def _build_plan(
     ref_columns = resolve_ref_columns(
         [*schemas, *patches], ref_targets
     )  # validates target_field ownership/uniqueness
-    ordered, parent_of, deferred_edges = _order_and_link(
+    ordered, parents_of, deferred_edges = _order_and_link(
         schemas, ref_targets, ref_columns, patches
     )
 
@@ -2072,6 +2168,17 @@ async def _build_plan(
     # migrate run always looked like it targeted a nonexistent table and
     # was silently skipped — see _diff_table's `will_exist` docstring.
     will_exist: set[str] = set()
+
+    async def linked_parents(child: TableSchema) -> list[str]:
+        """The parent tables a child table is linked to: the tables whose Child table field points at it that exist
+        (or are created in this plan). A Child table field in a table that is not there yet links nothing. No parent
+        at all is fine: the child is made first, and the parents point at it afterwards."""
+        return [
+            name
+            for name in parents_of.get(child.table, [])
+            if name in will_exist or await introspect.table_exists(conn, name)
+        ]
+
     for schema in ordered:
         if only_table and schema not in targets:
             continue
@@ -2098,28 +2205,26 @@ async def _build_plan(
             # first, which masked this exact ordering dependency.
             seen_plugins.add(schema.plugin)
 
-        parent_name = parent_of.get(schema.table)
-        if (
-            schema.child
-            and parent_name is not None
-            and parent_name not in will_exist
-            and not await introspect.table_exists(conn, parent_name)
-        ):
-            plan.warnings.append(
-                f"skipped child table '{schema.table}' (plugin '{schema.plugin}'): its parent "
-                f"table '{parent_name}' does not exist yet, so there is nothing to attach it to."
-            )
-            continue
+        linked = await linked_parents(schema) if schema.child else []
         table_ops, warns, skipped = await _diff_table(
             conn,
             schema,
             ref_targets=ref_targets,
             ref_columns=ref_columns,
-            parent_table=parent_of.get(schema.table),
+            parent_tables=linked,
             deferred_refs=frozenset(f for (t, f) in deferred_edges if t == schema.table),
         )
         plan.ops.extend(table_ops)
         plan.warnings.extend(warns)
+        if schema.child and not skipped:
+            plan.ops.extend(
+                await _diff_parent_link(
+                    conn,
+                    schema,
+                    linked,
+                    new_table=any(op.kind == "create_table" and op.table == schema.table for op in table_ops),
+                )
+            )
         if not skipped:
             applied.append(schema)
             # A brand-new table already got every declared unique_together
@@ -2239,7 +2344,6 @@ async def _build_plan(
             patch,
             ref_targets=ref_targets,
             ref_columns=ref_columns,
-            parent_table=None,
             will_exist=frozenset(will_exist),
             shared_declarers=shared_declarers,
             shared_skip=plan.shared_skip,
@@ -2248,6 +2352,18 @@ async def _build_plan(
         plan.warnings.extend(warns)
         if not skipped:
             applied.append(patch)
+
+    if only_table:
+        # Applying ONE table (the Schema Builder does) must still link the child tables it gains or loses: a Child
+        # table field is in the parent's file, but what it changes is the child's `parent` link. Without this a
+        # child made first would stay unlinked, and refuse every row, until the next full migrate.
+        for child in ordered:
+            if not child.child or child in targets or not await introspect.table_exists(conn, child.table):
+                continue
+            was = {k["table"] for k in await introspect.parent_foreign_keys(conn, child.table)}
+            was |= set(await introspect.trigger_args(conn, child.table, ddl.CHILD_GUARD_TRIGGER) or [])
+            if only_table in parents_of.get(child.table, []) or only_table in was:
+                plan.ops.extend(await _diff_parent_link(conn, child, await linked_parents(child), new_table=False))
 
     if not only_table:
         drop_ops, drop_warnings, candidates = await _dropped_table_ops(

@@ -241,7 +241,9 @@ class TableSchema:
 
     def child_fields(self) -> list[Field]:
         """This table's own TABLE-typed fields — each names a child schema
-        this table owns (see resolve_child_owners in migrate.py)."""
+        this table owns (see _resolve_child_parents in migrate.py). A child
+        table can be owned by several tables, or by none yet; one table can
+        own a given child table only once."""
         return [f for f in self.fields if f.type == "TABLE"]
 
 

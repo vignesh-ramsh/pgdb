@@ -195,6 +195,24 @@ async def single_column_constraints(
     return [r["conname"] for r in rows]
 
 
+async def parent_foreign_keys(conn: Any, table: str) -> list[dict]:
+    """The foreign keys on a child table's `parent` column: [{"name": constraint, "table": the table it points
+    at}], whatever name they were created under. Empty when `parent` has no key (or the table has none)."""
+    rows = await conn.fetch(
+        "select c.conname as name, dst.relname as target from pg_constraint c "
+        "join pg_class t on t.oid = c.conrelid "
+        "join pg_class dst on dst.oid = c.confrelid "
+        "join pg_namespace n on n.oid = t.relnamespace "
+        "where n.nspname = 'public' and t.relname = $1 and c.contype = 'f' "
+        "and cardinality(c.conkey) = 1 "
+        "and (select a.attname::text from pg_attribute a "
+        "     where a.attrelid = t.oid and a.attnum = c.conkey[1]) = 'parent' "
+        "order by c.conname",
+        table,
+    )
+    return [{"name": r["name"], "table": r["target"]} for r in rows]
+
+
 async def patch_registry_rows(conn: Any) -> list[dict]:
     """Every _field_registry row that a patch (not a schema) declared, across
     all tables. Empty before the registry exists."""

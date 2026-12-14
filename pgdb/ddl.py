@@ -43,14 +43,17 @@ class RefColumn:
 # System fields don't go through Field.sql_type() (they use sentinel types
 # not in fields.CANONICAL_TYPES) — rendered explicitly here instead.
 # ------------------------------------------------------------------------ #
-def _system_column_sql(f: Field, *, parent_table: str | None) -> str:
+def _system_column_sql(f: Field, *, parent_tables: Sequence[str] = ()) -> str:
     if f.id == "_id":
         # arc_uuid_generate_v7(), not Postgres's own gen_random_uuid() (v4) —
         # see BOOTSTRAP_FUNCTIONS_SQL below for why and how.
         return '"id" UUID PRIMARY KEY DEFAULT arc_uuid_generate_v7()'
     if f.id == "_parent":
-        assert parent_table is not None, "child table system fields require a resolved parent"
-        return f'"parent" UUID NOT NULL REFERENCES "{parent_table}"(id) ON DELETE CASCADE'
+        # One parent table: a real foreign key. None, or several: a column cannot point at more than one table, so
+        # the same rule is kept by triggers instead (arc_child_parent_guard / arc_child_cascade, child_link_sql).
+        if len(parent_tables) == 1:
+            return f'"parent" UUID NOT NULL REFERENCES "{parent_tables[0]}"(id) ON DELETE CASCADE'
+        return '"parent" UUID NOT NULL'
     if f.id == "_idx":
         return '"idx" INTEGER NOT NULL DEFAULT 0'
     if f.id in ("_created_at", "_updated_at"):
@@ -141,13 +144,14 @@ def default_sql(f: Field) -> str:
 def create_table_sql(
     schema: TableSchema,
     *,
-    parent_table: str | None = None,
+    parent_tables: Sequence[str] = (),
     ref_columns: dict[tuple[str, str], RefColumn] | None = None,
     deferred_refs: frozenset[str] = frozenset(),
 ) -> list[str]:
     """Returns the statements to create `schema` from nothing: the table,
     its indexes, and — for non-system tables — the soft-delete + updated_at
-    triggers. A `"system": true` table self-declares its own structure
+    triggers. A child table's `parent_tables` are the tables whose Child table field points at it: with exactly one,
+    its `parent` column gets a foreign key; otherwise child_link_sql() keeps the link (the caller adds it). A `"system": true` table self-declares its own structure
     entirely (pgdb.model) and stays outside the automatic soft-delete/
     audit machinery too, same as pgdb's own _trash/_field_registry/
     _patch_history (raw SQL, never through this function, but the same
@@ -155,7 +159,7 @@ def create_table_sql(
     ref_columns = ref_columns or {}
     columns: list[str] = []
     for f in schema.system_fields:
-        columns.append(_system_column_sql(f, parent_table=parent_table))
+        columns.append(_system_column_sql(f, parent_tables=parent_tables))
     for f in schema.fields:
         if f.is_column():
             columns.append(
@@ -560,7 +564,103 @@ BOOTSTRAP_FUNCTIONS_SQL: list[str] = [
     END;
     $$ LANGUAGE plpgsql
     """,
+    # A child row's `parent` must be the id of a row in one of the tables whose Child table field points at its table.
+    # With exactly one such table that is a plain foreign key. A column can't be a foreign key to two tables, and a
+    # child table that no parent points at yet has none to point at: for those (child_link_sql below) this trigger
+    # keeps the same rule. TG_ARGV is the list of parent tables; none means no row can be added until one points at it.
+    # The error is a foreign_key_violation (23503), so a caller handles it like the foreign key it stands in for.
+    """
+    CREATE OR REPLACE FUNCTION arc_child_parent_guard() RETURNS trigger AS $$
+    DECLARE
+        parent_table text;
+        found boolean;
+    BEGIN
+        IF TG_OP = 'UPDATE' AND NEW.parent IS NOT DISTINCT FROM OLD.parent THEN
+            RETURN NEW;
+        END IF;
+        IF TG_NARGS = 0 THEN
+            RAISE EXCEPTION 'insert or update on table "%" violates its parent link: no table has a Child table field '
+                'for it yet, so it cannot hold rows', TG_TABLE_NAME
+                USING ERRCODE = '23503';
+        END IF;
+        FOREACH parent_table IN ARRAY TG_ARGV LOOP
+            EXECUTE format('SELECT EXISTS (SELECT 1 FROM %I WHERE id = $1)', parent_table) INTO found USING NEW.parent;
+            IF found THEN
+                RETURN NEW;
+            END IF;
+        END LOOP;
+        RAISE EXCEPTION 'insert or update on table "%" violates its parent link: parent % is not a row of %',
+            TG_TABLE_NAME, NEW.parent, array_to_string(TG_ARGV, ' or ')
+            USING ERRCODE = '23503';
+    END;
+    $$ LANGUAGE plpgsql
+    """,
+    # What ON DELETE CASCADE does for the foreign key, for the parents of a child that has none (see above): a row of a
+    # parent table that is really deleted takes its child rows with it. TG_ARGV[0] is the child table. (A row deleted
+    # through the app is soft-deleted first, and arc_soft_delete_to_trash has already moved the child rows to the
+    # Trash by then; this is for a DELETE typed by hand.)
+    """
+    CREATE OR REPLACE FUNCTION arc_child_cascade() RETURNS trigger AS $$
+    BEGIN
+        EXECUTE format('DELETE FROM %I WHERE parent = $1', TG_ARGV[0]) USING OLD.id;
+        RETURN OLD;
+    END;
+    $$ LANGUAGE plpgsql
+    """,
 ]
+
+
+# ------------------------------------------------------------------------ #
+# A child table's link to its parent tables (the tables whose Child table field points at it).
+#   * exactly one parent table -> a foreign key on `parent` (ON DELETE CASCADE), as it always was;
+#   * none, or several         -> no foreign key (a column can't have two targets): arc_child_parent_guard on the child
+#     and arc_child_cascade on each parent keep the same rule.
+# ------------------------------------------------------------------------ #
+CHILD_GUARD_TRIGGER = "arc_child_parent"
+
+
+def child_cascade_trigger(child: str) -> str:
+    """The name of the DELETE trigger a parent table carries for `child`. Postgres cuts an identifier at 63
+    characters without a word, so a long table name is shortened with a hash of itself instead."""
+    name = f"arc_child_{child}"
+    if len(name) <= 63:
+        return name
+    import hashlib
+
+    return f"arc_child_{hashlib.md5(child.encode()).hexdigest()[:20]}_{child[:20]}"[:63]
+
+
+def child_foreign_key_sql(child: str, parent: str) -> list[str]:
+    """The foreign key of a child table's `parent` column to its only parent table."""
+    return [
+        f'ALTER TABLE "{child}" ADD CONSTRAINT "{child}_parent_fkey" FOREIGN KEY ("parent") '
+        f'REFERENCES "{parent}"(id) ON DELETE CASCADE'
+    ]
+
+
+def child_unlink_sql(child: str, parents: Sequence[str]) -> list[str]:
+    """Takes the trigger-kept link off: the guard on `child` and the cascade trigger on each of `parents`."""
+    out = [f'DROP TRIGGER IF EXISTS {CHILD_GUARD_TRIGGER} ON "{child}"']
+    out += [f'DROP TRIGGER IF EXISTS "{child_cascade_trigger(child)}" ON "{p}"' for p in parents]
+    return out
+
+
+def child_link_sql(child: str, parents: Sequence[str], previous: Sequence[str] = ()) -> list[str]:
+    """The trigger-kept link of `child` to `parents` (none, or two or more): the guard on the child's `parent`,
+    and a cascade trigger on each parent. The old triggers go first (`previous` are the parents it was linked to
+    before), so it is also what changes the list of parents."""
+    names = ", ".join(_sql_literal(p) for p in sorted(parents))
+    out = child_unlink_sql(child, sorted({*parents, *previous}))
+    out.append(
+        f'CREATE TRIGGER {CHILD_GUARD_TRIGGER} BEFORE INSERT OR UPDATE OF parent ON "{child}" '
+        f"FOR EACH ROW EXECUTE FUNCTION arc_child_parent_guard({names})"
+    )
+    for p in sorted(parents):
+        out.append(
+            f'CREATE TRIGGER "{child_cascade_trigger(child)}" AFTER DELETE ON "{p}" '
+            f"FOR EACH ROW EXECUTE FUNCTION arc_child_cascade({_sql_literal(child)})"
+        )
+    return out
 
 
 def audit_table_sql(plugin: str) -> list[str]:

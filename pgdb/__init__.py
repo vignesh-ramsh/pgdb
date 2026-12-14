@@ -48,6 +48,8 @@ from .model import (  # noqa: F401
 from .validation import ValidationError  # noqa: F401
 
 CAPABILITY = "pgdb"
+#: Broadcast by the admin after a schema or patch file is deleted; every process then reads the files again.
+SCHEMAS_REREAD_EVENT = "pgdb.schemas.reread"
 
 #: What PostgreSQL raises when a DELETE (here, the UPDATE of _state to 99 whose trigger deletes the row) hits a row
 #: another table still references. PostgreSQL 14 to 17 report ON DELETE RESTRICT as foreign_key_violation (23503);
@@ -433,9 +435,10 @@ class PgDbProvider:
     def forget_schema_file(self, path: Path) -> None:
         """Removes ONE schema file's entry from this process's in-memory registry
         (a table whose file was renamed: the old name must stop resolving here).
-        The counterpart of reload_schema_file; also in-process only."""
+        The counterpart of reload_schema_file; also in-process only. A patch file is forgotten the same way."""
         self._schemas = [s for s in self._schemas if s.source_path != path]
         self._by_table = {t: s for t, s in self._by_table.items() if s.source_path != path}
+        self._patches = [p for p in self._patches if p.source_path != path]
         self._invalidate_schema_caches()
 
     def reload_schema_file(self, path: Path, *, plugin: str, is_patch: bool) -> TableSchema:
@@ -1732,6 +1735,15 @@ def register(kernel: Any) -> None:
     # register(), so the subscription is attributed to "pgdb" and dies
     # with this kernel on a re-boot (arc.events' per-Kernel registry).
     arc.events.on(arc.events.RELOAD_EVENT, provider.reconcile)
+    # The same re-scan, asked for by name: the admin broadcasts it after it deletes a schema or patch FILE. Nothing in
+    # the database changes then, so the reload stamp above does not move, and without this every other process would
+    # keep serving a table whose schema is gone (the Data Browser would still list it and take new rows).
+    arc.events.on(SCHEMAS_REREAD_EVENT, provider.reconcile)
+    arc.events.declare(
+        SCHEMAS_REREAD_EVENT,
+        doc="Read every schema and patch file again now. Broadcast (arc.events.broadcast) by the admin after it "
+        "deletes a schema or patch file; each process then forgets the tables whose files are gone.",
+    )
     # What pgdb emits, so `arc events` can list it. Payload fields are the keyword arguments every handler gets.
     arc.events.declare(
         "pgdb.schema.changed",
