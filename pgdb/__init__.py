@@ -199,6 +199,17 @@ _MAX_BIND_PARAMS = 32_000
 _RELEASE_TIMEOUT_SECONDS = 10.0
 
 
+def _blank(value: Any) -> bool:
+    """An empty cell: nothing was typed or sent (None, or text that is only spaces)."""
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def _generated_names(schema: TableSchema) -> set[str]:
+    """The columns whose empty cell on an INSERT means "make one": the auto-generated UUID fields
+    (Field.auto_generate). Their INSERT says DEFAULT there, so the column's own default fills it."""
+    return {f.name for f in schema.fields if f.auto_generate}
+
+
 def _chunk_rows(rows: list, params_per_row: int) -> list[list]:
     """Splits `rows` into groups that each stay under _MAX_BIND_PARAMS once
     multiplied by `params_per_row` — insert_many/update_many run one SQL
@@ -1092,11 +1103,19 @@ class PgDbProvider:
             if created_by is not None:
                 columns.append("created_by")
                 clean = {**clean, "created_by": created_by}
-            placeholders = ", ".join(f"${i + 1}" for i in range(len(columns)))
+            generated = _generated_names(schema)
+            params: list[Any] = []
+            cells: list[str] = []
+            for col in columns:
+                if col in generated and _blank(clean[col]):
+                    cells.append("DEFAULT")
+                else:
+                    params.append(clean[col])
+                    cells.append(f"${len(params)}")
             col_list = ", ".join(f'"{c}"' for c in columns)
-            query = f'INSERT INTO "{table}" ({col_list}) VALUES ({placeholders}) RETURNING *'
+            query = f'INSERT INTO "{table}" ({col_list}) VALUES ({", ".join(cells)}) RETURNING *'
             try:
-                return _as_dict(await c.fetchrow(query, *(clean[col] for col in columns)))
+                return _as_dict(await c.fetchrow(query, *params))
             except asyncpg.ForeignKeyViolationError as exc:
                 raise validation.friendly_fk_error(exc, table=table) from exc
             except asyncpg.UniqueViolationError as exc:
@@ -1221,6 +1240,12 @@ class PgDbProvider:
             validation.validate_row(schema, clean)
             validation.validate_columns_known(schema, clean)
             cleaned.append(clean)
+        generated = _generated_names(schema)
+        for name in generated:
+            # An auto-generated field that some rows give and others leave out: the others are empty cells.
+            if any(name in clean for clean in cleaned):
+                for clean in cleaned:
+                    clean.setdefault(name, None)
         columns = self._require_homogeneous("insert_many", [set(c) for c in cleaned])
         if created_by is not None:
             columns = [*columns, "created_by"]
@@ -1240,13 +1265,17 @@ class PgDbProvider:
                 results: list[dict] = []
                 try:
                     for chunk in _chunk_rows(cleaned, len(columns)):
-                        value_rows, params, pi = [], [], 1
+                        value_rows: list[str] = []
+                        params: list[Any] = []
                         for clean in chunk:
-                            value_rows.append(
-                                f"({', '.join(f'${pi + j}' for j in range(len(columns)))})"
-                            )
-                            params.extend(clean[col] for col in columns)
-                            pi += len(columns)
+                            cells: list[str] = []
+                            for col in columns:
+                                if col in generated and _blank(clean[col]):
+                                    cells.append("DEFAULT")
+                                else:
+                                    params.append(clean[col])
+                                    cells.append(f"${len(params)}")
+                            value_rows.append(f"({', '.join(cells)})")
                         query = (
                             f'INSERT INTO "{table}" ({col_list}) VALUES {", ".join(value_rows)} '
                             f"RETURNING *"

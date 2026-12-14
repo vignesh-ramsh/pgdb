@@ -141,6 +141,11 @@ class Field:
     precision: int | None = None
     scale: int | None = None
     default: Any = None
+    # UUID only. A new row that leaves this field empty gets a fresh UUID (version 7, the kind every row's `id` is)
+    # from the database itself: the column's DEFAULT is arc_uuid_generate_v7(), so a row inserted any other way gets
+    # one too. A value that is given is kept as it is, and a row that already exists is never touched. Not for a
+    # primary key (always generated) and not together with a `default` (a column has one or the other).
+    auto_generate: bool = False
     options: tuple[str, ...] | None = None  # SELECT only — a fixed choice list
     list: bool = True  # UI-only (admin's Data Browser table/list view, docs/
     # admin-ui-ux-review.md #4) — NOT a DDL/storage concern,
@@ -245,6 +250,7 @@ def parse_field(raw: dict, *, table: str, index: int) -> Field:
     list_in_view = bool(raw.get("list", True))
     audit_ignore = bool(raw.get("audit_ignore", False))
     audit_hide = bool(raw.get("audit_hide", False))
+    auto_generate = bool(raw.get("auto_generate", False))
     group = raw.get("group")
     if group is not None and (not isinstance(group, str) or not group.strip()):
         raise FieldError(f"{where}: 'group', when given, must be a non-empty string.")
@@ -263,6 +269,21 @@ def parse_field(raw: dict, *, table: str, index: int) -> Field:
         )
     if primary_key and ftype != "UUID":
         raise FieldError(f"{where}: 'primary_key' is only valid for type UUID (got {ftype}).")
+    if auto_generate:
+        if ftype != "UUID":
+            raise FieldError(
+                f"{where}: 'auto_generate' is only valid for type UUID (got {ftype}); "
+                f"a REFERENCE points at a row that already exists."
+            )
+        if primary_key:
+            raise FieldError(
+                f"{where}: a primary key is always generated, so 'auto_generate' is not needed on it."
+            )
+        if raw.get("default") is not None:
+            raise FieldError(
+                f"{where}: 'auto_generate' and 'default' cannot be used together — a column "
+                f"has either a fixed default or a generated one."
+            )
     if ftype == "DECIMAL":
         # An unspecified precision / scale gets the defaults: NUMERIC(18,2).
         # Only a precision (10) keeps two decimals (10,2); only a scale (4) keeps
@@ -326,6 +347,7 @@ def parse_field(raw: dict, *, table: str, index: int) -> Field:
         precision=precision,
         scale=scale,
         default=default,
+        auto_generate=auto_generate,
         options=options,
         target=target,
         target_field=target_field,

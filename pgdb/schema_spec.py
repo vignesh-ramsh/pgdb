@@ -97,6 +97,7 @@ class FieldSpec(Struct, forbid_unknown_fields=True):
     precision: int | None = None
     scale: int | None = None
     default: Any = None
+    auto_generate: bool = False  # UUID only — see Field.auto_generate (pgdb.fields)
     options: list[str] | None = None
     target: str | None = None
     target_field: str | None = None

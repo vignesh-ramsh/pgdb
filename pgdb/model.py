@@ -41,7 +41,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Any
 
-from . import schema_spec
+from . import protected, schema_spec
 from .fields import Field, FieldError, parse_field
 from .schema_spec import CodecError
 
@@ -460,6 +460,15 @@ def _parse_unique_together(
     return groups
 
 
+def _refuse_protected_references(path: Path, table: str, fields: list[Field], plugin: str) -> None:
+    """A REFERENCE may not point at a table another plugin keeps for itself (pgdb.protected)."""
+    for f in fields:
+        if f.type == "REFERENCE" and f.target:
+            why = protected.reference_refusal(plugin, f.target)
+            if why:
+                raise SchemaError(f"{path}: table '{table}', field '{f.name}': {why}")
+
+
 def load_schema_file(path: Path, *, plugin: str) -> TableSchema:
     try:
         raw = json.loads(path.read_text())
@@ -544,6 +553,8 @@ def load_schema_file(path: Path, *, plugin: str) -> TableSchema:
             f"— this table already gets its 'id' auto-injected."
         )
 
+    _refuse_protected_references(path, table, fields, plugin)
+
     marked = [f.name for f in fields if f.audit_ignore or f.audit_hide]
     if marked and not audit:
         raise SchemaError(
@@ -620,6 +631,8 @@ def load_patch_file(path: Path, *, plugin: str) -> TableSchema:
         is_patch=True,
         skipped=skipped,
     )
+    _refuse_protected_references(path, table, fields, plugin)
+
     # A TABLE field in a patch gives the patched table a child table. The child's
     # own schema ("child": true) belongs to THIS plugin; pgdb.migrate skips the
     # field, with a warning, while that schema or the patched table is missing.

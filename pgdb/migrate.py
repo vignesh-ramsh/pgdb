@@ -64,7 +64,7 @@ from typing import Any, Literal
 import arc
 import asyncpg
 
-from . import ddl, introspect
+from . import ddl, introspect, protected
 from .fields import Field, FieldError
 from .model import SchemaError, TableSchema, load_schemas_dir
 
@@ -472,6 +472,11 @@ def resolve_ref_targets(schemas: list[TableSchema]) -> dict[str, str]:
                         f"schema '{s.table}', field '{f.name}': target '{f.target}' "
                         f"does not match any known schema file name or table name."
                     )
+                if f.type == "REFERENCE":
+                    # also by resolved table name: a target spelled as a table is caught here, not only a file stem
+                    why = protected.reference_refusal(s.plugin, target_schema.table)
+                    if why:
+                        raise MigrationError(f"schema '{s.table}', field '{f.name}': {why}")
                 ref_targets[f.target] = target_schema.table
     return ref_targets
 
@@ -734,6 +739,8 @@ def default_key(f: Field) -> str | None:
     next diff compares against (None = no default). Scalars keep the plain
     str() form older registry rows already hold; a JSON dict/list is stored as
     JSON text, so the same value always compares equal."""
+    if f.auto_generate:
+        return ddl.default_sql(f)
     if f.default is None:
         return None
     if isinstance(f.default, (dict, list)):
@@ -1482,7 +1489,7 @@ async def _diff_table(
             # is marked destructive=True for exactly this class of risk;
             # add_column was the one exception, always green/"safe" in the
             # plan even when it was this likely to fail at apply time.
-            risky = f.required and f.default is None
+            risky = f.required and f.default is None and not f.auto_generate
             ops.append(
                 Op(
                     kind="add_column",
@@ -1749,7 +1756,7 @@ async def _diff_table(
 
         new_default = default_key(f)
         if not f.primary_key and new_default != prev.get("default"):
-            if f.default is None:
+            if new_default is None:
                 ops.append(
                     Op(
                         kind="drop_default",
@@ -2708,7 +2715,7 @@ def registry_upsert_sql(
             # original precision/scale forever.
             precision = f.precision if f.type == "DECIMAL" and f.precision is not None else "NULL"
             scale = f.scale if f.type == "DECIMAL" and f.scale is not None else "NULL"
-            default = f"'{_q(default_key(f))}'" if f.default is not None else "NULL"
+            default = f"'{_q(default_key(f))}'" if default_key(f) is not None else "NULL"
             ref_table = (
                 f"'{_q(ref_targets[f.target])}'" if f.type in ("REFERENCE", "TABLE") else "NULL"
             )

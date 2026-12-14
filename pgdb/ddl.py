@@ -96,7 +96,7 @@ def _user_column_sql(
     parts = [f'"{f.name}"', sql_type]
     if f.required:
         parts.append("NOT NULL")
-    if f.default is not None:
+    if f.default is not None or f.auto_generate:
         parts.append(f"DEFAULT {default_sql(f)}")
     if ref is not None and not deferred:
         parts.append(f'REFERENCES "{ref.table}"("{ref.column}") ON DELETE RESTRICT')
@@ -130,7 +130,10 @@ def default_sql(f: Field) -> str:
     """The SQL after `DEFAULT` for one field. A DATETIME/DATE default of
     "now"/"now()"/"current_timestamp" (or "today"/"current_date") becomes a real
     function call that Postgres runs for each new row; everything else is a
-    literal."""
+    literal. An auto-generated UUID column (Field.auto_generate) defaults to the
+    function that makes every row's own `id`."""
+    if f.auto_generate:
+        return "arc_uuid_generate_v7()"
     value = f.default
     if f.type in ("DATETIME", "DATE") and isinstance(value, str):
         word = value.strip().lower()
