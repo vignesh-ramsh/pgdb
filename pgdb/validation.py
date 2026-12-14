@@ -116,6 +116,21 @@ def friendly_delete_fk_error(exc: Exception, *, table: str) -> ValidationError:
     return ValidationError(f"'{table}': can't delete — {detail}")
 
 
+def friendly_not_null_error(exc: Exception, *, table: str) -> ValidationError:
+    """Translates asyncpg's NotNullViolationError the same way friendly_unique_error (below) translates a
+    unique violation. validate_row already refuses a missing REQUIRED field before the write, so this is
+    what is left: a column that has no field of its own, which is above all a child row's `parent` (it
+    belongs to a parent row and is never a declared field), and its `idx`. Without it the caller got a
+    raw database error and a server error instead of a message that says what to fill in."""
+    column = getattr(exc, "column_name", None)
+    if column == "parent":
+        return ValidationError(f"'{table}': 'parent' is required: a child row belongs to a parent row, choose which one")
+    if column:
+        return ValidationError(f"'{table}': '{column}' is required")
+    detail = getattr(exc, "detail", None) or str(exc)
+    return ValidationError(f"'{table}': a required value is missing ({detail})")
+
+
 def friendly_unique_error(exc: Exception, *, table: str) -> ValidationError:
     """Translates asyncpg's UniqueViolationError the same way
     friendly_fk_error (above) translates a FK violation — a `"unique": true`

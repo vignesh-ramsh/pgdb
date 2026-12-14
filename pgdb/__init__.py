@@ -1120,6 +1120,8 @@ class PgDbProvider:
                 raise validation.friendly_fk_error(exc, table=table) from exc
             except asyncpg.UniqueViolationError as exc:
                 raise validation.friendly_unique_error(exc, table=table) from exc
+            except asyncpg.NotNullViolationError as exc:
+                raise validation.friendly_not_null_error(exc, table=table) from exc
 
     async def update(
         self,
@@ -1156,6 +1158,8 @@ class PgDbProvider:
                 raise validation.friendly_fk_error(exc, table=table) from exc
             except asyncpg.UniqueViolationError as exc:
                 raise validation.friendly_unique_error(exc, table=table) from exc
+            except asyncpg.NotNullViolationError as exc:
+                raise validation.friendly_not_null_error(exc, table=table) from exc
 
     async def soft_delete(
         self, table: str, id: UUID, *, deleted_by: str | None = None, conn: Any = None
@@ -1285,6 +1289,8 @@ class PgDbProvider:
                     raise validation.friendly_fk_error(exc, table=table) from exc
                 except asyncpg.UniqueViolationError as exc:
                     raise validation.friendly_unique_error(exc, table=table) from exc
+                except asyncpg.NotNullViolationError as exc:
+                    raise validation.friendly_not_null_error(exc, table=table) from exc
                 return results
 
     async def update_many(
@@ -1397,6 +1403,8 @@ class PgDbProvider:
                     raise validation.friendly_fk_error(exc, table=table) from exc
                 except asyncpg.UniqueViolationError as exc:
                     raise validation.friendly_unique_error(exc, table=table) from exc
+                except asyncpg.NotNullViolationError as exc:
+                    raise validation.friendly_not_null_error(exc, table=table) from exc
                 return results
 
     async def soft_delete_many(
@@ -1586,6 +1594,7 @@ class PgDbProvider:
 def register(kernel: Any) -> None:
     kernel.settings.declare(
         DSN_KEY, secret=True,
+        type=str,
         doc="The address of the PostgreSQL database ARC uses, written like "
         "`postgresql://user:password@host:5432/database`. It contains the password, so it is kept as a secret. "
         "ARC cannot start without it.",
@@ -1630,6 +1639,7 @@ def register(kernel: Any) -> None:
     kernel.settings.declare(
         budget.PLAN_KEY,
         default="",
+        type=str,
         doc="A note written by `arc deploy`: how many database connections each kind of process may use, and the "
         "limit it was planned for. Do not edit it. To change the number for one kind of process, set "
         "`pgdb_pool_max_size_<role>`.",
