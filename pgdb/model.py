@@ -206,7 +206,7 @@ class TableSchema:
     layout: tuple[dict, ...] = ()  # UI-only, never read by migrate/relay: how the admin Row Details
     # popup lays this table out — the file's `fields` list in order, each entry either
     # {"field": <name>} or a break {"break": "tab" | "section" | "column", "label"?, "collapsed"?}.
-    # Empty when the file has no breaks (see _split_layout).
+    # Empty when the file has no breaks (see _split_layout). A patch's layout covers only the fields that patch adds.
 
     def all_fields(self) -> list[Field]:
         return [*self.system_fields, *self.fields]
@@ -264,15 +264,13 @@ def is_break(entry: Any) -> bool:
     return isinstance(entry, dict) and "break" in entry
 
 
-def _split_layout(raw: dict, path: Path, *, is_patch: bool) -> tuple[dict, tuple[dict, ...]]:
-    """(the file without its breaks, its layout). The layout is () when there are no breaks."""
+def _split_layout(raw: dict, path: Path) -> tuple[dict, tuple[dict, ...]]:
+    """(the file without its breaks, its layout). The layout is () when there are no breaks. A patch holds breaks
+    too: they lay out the fields IT adds (the admin shows them after the table's own tabs, in the patch's own tab,
+    or, with no tab break, in the shared "Addons" tab), the same rules as a schema file's."""
     raw_fields = raw.get("fields", [])
     if not isinstance(raw_fields, list) or not any(is_break(e) for e in raw_fields):
         return raw, ()
-    if is_patch:
-        raise SchemaError(
-            f"{path}: a patch cannot hold layout breaks — the table's own schema file lays the table out."
-        )
     layout: list[dict] = []
     tab_labels: set[str] = set()
     column_breaks = 0  # in the current section
@@ -476,7 +474,7 @@ def load_schema_file(path: Path, *, plugin: str) -> TableSchema:
         raise SchemaError(f"{path}: not valid JSON ({exc}).") from exc
     if not isinstance(raw, dict):
         raise SchemaError(f"{path}: schema file must be a JSON object.")
-    raw, layout = _split_layout(raw, path, is_patch=False)
+    raw, layout = _split_layout(raw, path)
 
     # Fast structural pre-check (pgdb.schema_spec) — a typo'd key, a wrong
     # JSON type, or an unknown field `type` name fails HERE with one clear
@@ -596,7 +594,7 @@ def load_patch_file(path: Path, *, plugin: str) -> TableSchema:
         raise SchemaError(f"{path}: not valid JSON ({exc}).") from exc
     if not isinstance(raw, dict):
         raise SchemaError(f"{path}: patch file must be a JSON object.")
-    _split_layout(raw, path, is_patch=True)  # refuses breaks: a patch does not lay a table out
+    raw, layout = _split_layout(raw, path)  # a patch's breaks lay out its own fields
 
     try:
         schema_spec.validate_patch_dict(raw)
@@ -634,6 +632,7 @@ def load_patch_file(path: Path, *, plugin: str) -> TableSchema:
         is_patch=True,
         warnings=_skipped_warnings(path, skipped),
         skipped_fields=tuple(skipped),
+        layout=layout,
     )
 
 
