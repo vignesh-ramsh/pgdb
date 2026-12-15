@@ -865,6 +865,8 @@ def _drift_warnings(
     if not schema.is_patch:
         # Another plugin's patched-in columns are in all_rows: theirs, not drift.
         known = {s.name for s in schema.system_fields} | {r["name"] for r in all_rows}
+        if schema.child:
+            known.add("idx")  # child tables made before `idx` was dropped keep the column, unused
         for name in sorted(set(live) - known):
             out.append(
                 f"drift on '{schema.table}': column '{name}' exists in the database but no "
@@ -885,12 +887,12 @@ def _refuse_table_kind_change(schema: TableSchema, live: dict[str, dict]) -> Non
         if "_state" in live and "_state" not in declared:
             was = "a normal or child table"
     else:
-        live_child = {"parent", "idx"} <= set(live)
+        live_child = "parent" in live and "parent" not in declared
         if "_state" not in live:
             was = "a system table"
         elif schema.child and not live_child:
             was = "a normal table"
-        elif not schema.child and live_child and not {"parent", "idx"} <= declared:
+        elif not schema.child and live_child:
             was = "a child table"
     if was is not None:
         now = "a system" if schema.system else ("a child" if schema.child else "a normal")

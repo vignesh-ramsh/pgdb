@@ -12,7 +12,7 @@ and apply, without ever importing a business plugin's Python code to do it.
 
 System-field injection (never declared by a business plugin):
   * normal table:  id, created_at, updated_at, created_by, updated_by, _state
-  * child table:   id, parent, idx, created_at, updated_at, created_by,
+  * child table:   id, parent, created_at, updated_at, created_by,
                     updated_by, _state — each child row tracks its own
                     creation/update independently of the parent row; there
                     is no inheritance from the parent's own audit fields.
@@ -161,7 +161,6 @@ CHILD_SYSTEM_FIELDS = [
     Field(
         id="_parent", name="parent", type="REFERENCE_UUID"
     ),  # FK target filled in once the owning parent is known
-    Field(id="_idx", name="idx", type="INT"),
     Field(id="_created_at", name="created_at", type="DATETIME"),
     Field(id="_updated_at", name="updated_at", type="DATETIME"),
     # created_by/updated_by track who created/last-touched THIS child row

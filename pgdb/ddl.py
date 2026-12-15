@@ -54,8 +54,6 @@ def _system_column_sql(f: Field, *, parent_tables: Sequence[str] = ()) -> str:
         if len(parent_tables) == 1:
             return f'"parent" UUID NOT NULL REFERENCES "{parent_tables[0]}"(id) ON DELETE CASCADE'
         return '"parent" UUID NOT NULL'
-    if f.id == "_idx":
-        return '"idx" INTEGER NOT NULL DEFAULT 0'
     if f.id in ("_created_at", "_updated_at"):
         return f'"{f.name}" TIMESTAMPTZ NOT NULL DEFAULT now()'
     if f.id in ("_created_by", "_updated_by"):

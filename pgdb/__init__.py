@@ -162,10 +162,10 @@ def _mark_unavailable(exc: BaseException, *, client_query_timeout: float | None 
 
 # Only the fields the DB (or the CRUD helpers themselves) always supplies a
 # correct value for get silently stripped from a caller's insert()/update()
-# payload. `parent` and `idx` are also system-injected DDL (every child
-# table gets them automatically), but neither has a value the database can
-# invent on its own — `parent` is required with no default (which row this
-# child belongs to) — so both must stay caller-settable.
+# payload. `parent` is also system-injected DDL (every child table gets it
+# automatically), but it has no value the database can invent on its own —
+# it is required with no default (which row this child belongs to) — so it
+# must stay caller-settable.
 _SYSTEM_COLUMN_NAMES = frozenset(
     {"id", "created_at", "updated_at", "created_by", "updated_by", "_state"}
 )
@@ -1347,9 +1347,9 @@ class PgDbProvider:
             # schema.all_fields() (system fields + business fields), not just
             # schema.fields — `columns` can include "updated_by" (added just
             # above whenever updated_by is not None) or, for a child table, a
-            # caller-supplied "parent"/"idx" (neither is in
-            # _SYSTEM_COLUMN_NAMES, so both pass through as ordinary caller
-            # columns) — all three are system_fields, not schema.fields, and
+            # caller-supplied "parent" (it is not in
+            # _SYSTEM_COLUMN_NAMES, so it passes through as an ordinary caller
+            # column) — both are system_fields, not schema.fields, and
             # a lookup miss here is a real KeyError, not a graceful fallback
             # (confirmed live: bulk-editing rows through admin's Data Browser,
             # the first real caller to pass updated_by through this path).
