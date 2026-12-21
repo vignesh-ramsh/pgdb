@@ -99,7 +99,7 @@ class PoolExhausted(TimeoutError):
 #: Retry-After, in seconds, for a request that failed because the database could not be reached. Longer than
 #: PoolExhausted's: a restart or a failover takes seconds, a busy pool frees up in a moment.
 UNAVAILABLE_RETRY_AFTER_SECONDS = 5
-_UNAVAILABLE_DETAIL = "a service this server depends on is not answering — retry shortly"
+_UNAVAILABLE_DETAIL = "The service is temporarily unavailable. Try again shortly."
 
 #: Errors that mean the DATABASE could not be reached or went away, whichever query raised them: SQLSTATE
 #: class 08 (connection exception, which includes asyncpg's "connection was closed in the middle of

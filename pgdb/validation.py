@@ -22,7 +22,34 @@ _PHONE_RE = re.compile(r"^\+?[0-9\s\-()]{6,20}$")
 
 
 class ValidationError(ValueError):
-    pass
+    """`str(exc)` is the full message, for a developer, the CLI and the log. An HTTP caller is told
+    `public_message` with `http_status` and `http_code` instead (the gateway reads these attributes):
+    no table name, no value, no list of columns."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        public: str = "The data is not valid.",
+        status: int = 422,
+        code: str = "invalid_value",
+        field: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.public_message = public
+        self.http_status = status
+        self.http_code = code
+        self.http_extra = {"field": field} if field else {}
+
+
+def _quoted(name: str) -> str:
+    return f"'{name[:64]}'"
+
+
+def _key_columns(exc: Exception) -> str | None:
+    """The column(s) of the constraint Postgres names in its detail: `Key (a, b)=(..)`."""
+    found = re.search(r"Key \(([^)]*)\)=", getattr(exc, "detail", None) or "")
+    return found.group(1).replace('"', "") if found else None
 
 
 def validate_row(schema: TableSchema, data: dict[str, Any]) -> None:
@@ -30,6 +57,8 @@ def validate_row(schema: TableSchema, data: dict[str, Any]) -> None:
     Raises ValidationError with every problem found (not just the first),
     so a caller can show them all at once instead of one-at-a-time."""
     problems: list[str] = []
+    public: list[str] = []
+    fields: list[str] = []
 
     for f in schema.fields:
         if f.type not in ("EMAIL", "PHONE", "SELECT"):
@@ -39,15 +68,25 @@ def validate_row(schema: TableSchema, data: dict[str, Any]) -> None:
             continue
         if f.type == "EMAIL" and not _EMAIL_RE.match(str(value)):
             problems.append(f"'{f.name}': '{value}' is not a valid email address.")
+            public.append(f"{_quoted(f.name)} is not a valid email address.")
+            fields.append(f.name)
         elif f.type == "PHONE" and not _PHONE_RE.match(str(value)):
             problems.append(f"'{f.name}': '{value}' is not a valid phone number.")
+            public.append(f"{_quoted(f.name)} is not a valid phone number.")
+            fields.append(f.name)
         elif f.type == "SELECT":
             options = f.options_list()
             if value not in options:
                 problems.append(f"'{f.name}': '{value}' is not one of {options}.")
+                public.append(f"{_quoted(f.name)} is not an allowed value.")
+                fields.append(f.name)
 
     if problems:
-        raise ValidationError(f"validation failed for '{schema.table}': " + "; ".join(problems))
+        raise ValidationError(
+            f"validation failed for '{schema.table}': " + "; ".join(problems),
+            public=" ".join(public),
+            field=fields[0],
+        )
 
 
 def validate_columns_known(schema: TableSchema, data: dict[str, Any]) -> None:
@@ -63,7 +102,10 @@ def validate_columns_known(schema: TableSchema, data: dict[str, Any]) -> None:
     if unknown:
         raise ValidationError(
             f"'{schema.table}': unknown field(s) {sorted(unknown)} — not a declared "
-            f"column (known: {sorted(known)})."
+            f"column (known: {sorted(known)}).",
+            public=f"Unknown field: {', '.join(_quoted(str(k)) for k in sorted(unknown, key=str))}.",
+            status=400,
+            code="invalid_arguments",
         )
 
 
@@ -90,11 +132,15 @@ def friendly_fk_error(exc: Exception, *, table: str) -> ValidationError:
         else None
     )
     detail = getattr(exc, "detail", None) or str(exc)
+    field = field or _key_columns(exc)
+    refusal = {
+        "public": f"The selected {_quoted(field)} does not exist." if field else "A referenced record does not exist.",
+        "code": "invalid_reference",
+        "field": field,
+    }
     if field:
-        return ValidationError(
-            f"'{table}': '{field}' references a row that doesn't exist ({detail})"
-        )
-    return ValidationError(f"'{table}': {detail}")
+        return ValidationError(f"'{table}': '{field}' references a row that doesn't exist ({detail})", **refusal)
+    return ValidationError(f"'{table}': {detail}", **refusal)
 
 
 def friendly_delete_fk_error(exc: Exception, *, table: str) -> ValidationError:
@@ -113,7 +159,12 @@ def friendly_delete_fk_error(exc: Exception, *, table: str) -> ValidationError:
     still referenced from table \"...\""; 18 drops the word "still") already says exactly what
     happened; this just frames it instead of trying to out-guess it."""
     detail = getattr(exc, "detail", None) or str(exc)
-    return ValidationError(f"'{table}': can't delete — {detail}")
+    return ValidationError(
+        f"'{table}': can't delete — {detail}",
+        public="This record can't be deleted because other records depend on it.",
+        status=409,
+        code="in_use",
+    )
 
 
 def friendly_not_null_error(exc: Exception, *, table: str) -> ValidationError:
@@ -123,12 +174,17 @@ def friendly_not_null_error(exc: Exception, *, table: str) -> ValidationError:
     belongs to a parent row and is never a declared field). Without it the caller got a
     raw database error and a server error instead of a message that says what to fill in."""
     column = getattr(exc, "column_name", None)
-    if column == "parent":
-        return ValidationError(f"'{table}': 'parent' is required: a child row belongs to a parent row, choose which one")
     if column:
-        return ValidationError(f"'{table}': '{column}' is required")
+        message = (
+            f"'{table}': 'parent' is required: a child row belongs to a parent row, choose which one"
+            if column == "parent"
+            else f"'{table}': '{column}' is required"
+        )
+        return ValidationError(message, public=f"{_quoted(column)} is required.", code="required", field=column)
     detail = getattr(exc, "detail", None) or str(exc)
-    return ValidationError(f"'{table}': a required value is missing ({detail})")
+    return ValidationError(
+        f"'{table}': a required value is missing ({detail})", public="A required value is missing.", code="required"
+    )
 
 
 def friendly_unique_error(exc: Exception, *, table: str) -> ValidationError:
@@ -148,6 +204,13 @@ def friendly_unique_error(exc: Exception, *, table: str) -> ValidationError:
         else None
     )
     detail = getattr(exc, "detail", None) or str(exc)
+    columns = _key_columns(exc) or field
+    if not columns:
+        public = "A record with these values already exists."
+    else:
+        named = " and ".join(_quoted(c.strip()) for c in columns.split(","))
+        public = f"A record with this {named} already exists."
+    refusal = {"public": public, "status": 409, "code": "duplicate", "field": columns}
     if field:
-        return ValidationError(f"'{table}': '{field}' must be unique ({detail})")
-    return ValidationError(f"'{table}': {detail}")
+        return ValidationError(f"'{table}': '{field}' must be unique ({detail})", **refusal)
+    return ValidationError(f"'{table}': {detail}", **refusal)
