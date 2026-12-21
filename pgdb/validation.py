@@ -12,13 +12,23 @@ module rather than re-implementing per-type checks.
 
 from __future__ import annotations
 
+import datetime as dt
 import re
+from decimal import ROUND_HALF_UP, Context, Decimal, InvalidOperation
 from typing import Any
+from uuid import UUID
 
 from .model import TableSchema
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _PHONE_RE = re.compile(r"^\+?[0-9\s\-()]{6,20}$")
+_VARCHAR_RE = re.compile(r"^VARCHAR\((\d+)\)$")
+_NUMERIC_RE = re.compile(r"^NUMERIC\((\d+),\s*(\d+)\)$")
+_HEX_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+_INT_RANGES = {"INTEGER": 2**31, "BIGINT": 2**63}
+
+#: (public sentence, developer reason) for one value a column cannot hold.
+_Problem = tuple[str, str]
 
 
 class ValidationError(ValueError):
@@ -106,6 +116,135 @@ def validate_columns_known(schema: TableSchema, data: dict[str, Any]) -> None:
             public=f"Unknown field: {', '.join(_quoted(str(k)) for k in sorted(unknown, key=str))}.",
             status=400,
             code="invalid_arguments",
+        )
+
+
+def _wrong(kind: str) -> _Problem:
+    return f"is not a valid {kind}.", f"not a valid {kind}"
+
+
+def _too_large(value_is_negative: bool, sql_type: str) -> _Problem:
+    word = "small" if value_is_negative else "large"
+    return f"is too {word}.", f"too {word} for {sql_type}"
+
+
+def _text_problem(value: Any, limit: int | None) -> _Problem | None:
+    if not isinstance(value, str):
+        return _wrong("text value")
+    if "\x00" in value:
+        return "contains a character that can't be saved.", "contains a NUL character"
+    # PostgreSQL drops spaces past the limit without complaint, so they don't count.
+    if limit is not None and len(value) > limit and len(value.rstrip(" ")) > limit:
+        return (
+            f"is too long (maximum: {limit} characters).",
+            f"{len(value)} characters, the column holds {limit}",
+        )
+    return None
+
+
+def _int_problem(value: Any, sql_type: str) -> _Problem | None:
+    if not hasattr(value, "__int__"):
+        return _wrong("whole number")
+    bound = _INT_RANGES[sql_type]
+    try:
+        number = int(value)
+    except OverflowError:  # infinity
+        return _too_large(value < 0, sql_type)
+    except (ValueError, InvalidOperation):  # not a number
+        return _wrong("whole number")
+    return None if -bound <= number < bound else _too_large(number < 0, sql_type)
+
+
+def _float_problem(value: Any) -> _Problem | None:
+    if not hasattr(value, "__float__"):
+        return _wrong("number")
+    try:
+        float(value)
+    except OverflowError:
+        return _too_large(value < 0, "DOUBLE PRECISION")
+    except (ValueError, InvalidOperation):
+        return _wrong("number")
+    return None
+
+
+def _decimal_problem(value: Any, precision: int, scale: int) -> _Problem | None:
+    if not isinstance(value, (int, float, str, Decimal)):
+        return _wrong("number")
+    try:
+        number = Decimal(str(value)) if isinstance(value, float) else Decimal(value)
+    except (ValueError, InvalidOperation):
+        return _wrong("number")
+    if number.is_nan():
+        return None  # NUMERIC holds NaN
+    sql_type = f"NUMERIC({precision},{scale})"
+    if number.is_infinite():
+        return _too_large(number < 0, sql_type)
+    if number and number.adjusted() >= precision - scale:
+        return _too_large(number < 0, sql_type)
+    # It may still round up over the limit: 9999.995 into NUMERIC(6,2) is 10000.00.
+    context = Context(prec=precision + scale + 5)
+    rounded = number.quantize(Decimal(1).scaleb(-scale), rounding=ROUND_HALF_UP, context=context)
+    if rounded and rounded.adjusted() >= precision - scale:
+        return _too_large(number < 0, sql_type)
+    return None
+
+
+def _is_uuid(value: Any) -> bool:
+    if isinstance(value, UUID):
+        return True
+    return isinstance(value, str) and 32 <= len(value) <= 36 and bool(_HEX_RE.match(value.replace("-", "")))
+
+
+def _storage_problem(value: Any, sql_type: str) -> _Problem | None:
+    """Why a column of `sql_type` cannot hold `value`, or None. Mirrors what the driver and PostgreSQL
+    accept, so nothing that saves is refused here (tests/test_value_checks.py compares the two).
+    A type not listed (JSONB) is left to the database."""
+    if sql_type == "TEXT":
+        return _text_problem(value, None)
+    if found := _VARCHAR_RE.match(sql_type):
+        return _text_problem(value, int(found.group(1)))
+    if sql_type in _INT_RANGES:
+        return _int_problem(value, sql_type)
+    if found := _NUMERIC_RE.match(sql_type):
+        return _decimal_problem(value, int(found.group(1)), int(found.group(2)))
+    if sql_type == "DOUBLE PRECISION":
+        return _float_problem(value)
+    if sql_type == "BOOLEAN":
+        return None if isinstance(value, bool) else ("must be true or false.", "not true or false")
+    if sql_type == "DATE":
+        return None if isinstance(value, dt.date) else _wrong("date")
+    if sql_type == "TIME":
+        return None if isinstance(value, (dt.time, dt.datetime)) else _wrong("time")
+    if sql_type == "TIMESTAMPTZ":
+        return None if isinstance(value, dt.date) else _wrong("date and time")
+    if sql_type == "UUID":
+        return None if _is_uuid(value) else _wrong("ID")
+    return None
+
+
+def validate_storage(table: str, column_types: dict[str, str], data: dict[str, Any]) -> None:
+    """Refuses a value its column cannot hold (too long, out of range, wrong kind) before the write,
+    so the answer can name the column. PostgreSQL's own error does not say which one it was, and an
+    explicit cast to VARCHAR(n), as in a bulk update, cuts long text off without any error."""
+    problems: list[str] = []
+    public: list[str] = []
+    fields: list[str] = []
+    for name, value in data.items():
+        sql_type = column_types.get(name)
+        if value is None or sql_type is None:
+            continue
+        problem = _storage_problem(value, sql_type)
+        if problem is None:
+            continue
+        sentence, reason = problem
+        problems.append(f"'{name}': {reason} (got {repr(value)[:80]}).")
+        public.append(f"{_quoted(name)} {sentence}")
+        fields.append(name)
+    if problems:
+        raise ValidationError(
+            f"validation failed for '{table}': " + "; ".join(problems),
+            public=" ".join(public),
+            field=fields[0],
         )
 
 

@@ -142,6 +142,40 @@ def _database_unavailable(exc: BaseException, *, connecting: bool) -> bool:
     return isinstance(exc, (TimeoutError, ConnectionError)) and _raised_by_asyncpg(exc)
 
 
+#: PostgreSQL's refusals of a value, and what an HTTP caller is told. Deliberately not all of class 22:
+#: division by zero in a query is a fault in the query, and stays a 500.
+_BAD_VALUE_ERRORS: tuple[tuple[tuple[type[BaseException], ...], str], ...] = (
+    ((asyncpg.StringDataRightTruncationError,), "A value is too long."),
+    ((asyncpg.NumericValueOutOfRangeError,), "A number is too large."),
+    (
+        (
+            asyncpg.InvalidTextRepresentationError,
+            asyncpg.InvalidDatetimeFormatError,
+            asyncpg.DatetimeFieldOverflowError,
+            asyncpg.CharacterNotInRepertoireError,
+            asyncpg.UntranslatableCharacterError,
+        ),
+        "A value has the wrong format.",
+    ),
+)
+
+
+def _mark_bad_value(exc: BaseException) -> None:
+    """Marks a value the database or the driver refused as a 422 the caller can act on, in place, so
+    every `except` already written still catches it. Writes are checked by name before they get here
+    (validation.validate_storage); this is for the rest. The log gets the full error."""
+    public = next((text for kinds, text in _BAD_VALUE_ERRORS if isinstance(exc, kinds)), None)
+    # The driver's own refusal to encode an argument is this exact class. Not isinstance: its subclasses
+    # include faults in a query (DivisionByZeroError).
+    if public is None and type(exc) is asyncpg.DataError:
+        public = "A value has the wrong format."
+    if public is None or getattr(exc, "http_status", None) is not None:
+        return
+    exc.public_message = public  # type: ignore[attr-defined]
+    exc.http_status, exc.http_code = 422, "invalid_value"  # type: ignore[attr-defined]
+    exc.http_log_level = logging.ERROR  # type: ignore[attr-defined]
+
+
 def _mark_unavailable(exc: BaseException, *, client_query_timeout: float | None = None) -> None:
     """Marks `exc` IN PLACE (`http_status = 503`, `retry_after`, `http_detail`) rather than replacing it, so
     every `except ConnectionRefusedError` / `except OSError` / `except asyncpg.PostgresError` already written
@@ -959,6 +993,8 @@ class PgDbProvider:
             caller_failed = True
             if _database_unavailable(exc, connecting=False):
                 _mark_unavailable(exc, client_query_timeout=self.client_query_timeout())
+            else:
+                _mark_bad_value(exc)
             raise
         except BaseException:  # cancelled (a handler deadline, a client gone, shutdown)
             caller_failed = True
@@ -1090,6 +1126,34 @@ class PgDbProvider:
     # Relay's future engine wraps these with hooks/RBAC/query bounds; it
     # doesn't reinvent field validation or the soft-delete contract below.
     # ------------------------------------------------------------------ #
+    def _column_types(self, schema: TableSchema) -> dict[str, str]:
+        """Column name -> the SQL type it really has in the database.
+
+        f.sql_type() alone is wrong for a REFERENCE field whose target_field points at a non-"id"
+        column (it always says UUID, but the column may be e.g. VARCHAR(8)), so those go through the
+        cross-schema resolution. schema.all_fields(), not schema.fields: a write can include
+        "updated_by" or a child row's "parent", which are system fields. REFERENCE_PK and
+        REFERENCE_UUID (id and parent) have no SQL template; both are plain UUID columns."""
+        ref_columns = self.ref_columns()
+
+        def _type(f) -> str:
+            if f.type == "REFERENCE":
+                return ref_columns[(schema.table, f.name)].sql_type
+            if f.type in ("REFERENCE_PK", "REFERENCE_UUID"):
+                return "UUID"
+            return f.sql_type()
+
+        return {f.name: _type(f) for f in schema.all_fields() if f.is_column()}
+
+    def _check_values(self, schema: TableSchema, rows: list[dict[str, Any]]) -> None:
+        """validation.validate_storage for every row of a write. A blank generated field is left out:
+        the database fills it (DEFAULT)."""
+        types = self._column_types(schema)
+        generated = _generated_names(schema)
+        for row in rows:
+            given = {k: v for k, v in row.items() if not (k in generated and _blank(v))}
+            validation.validate_storage(schema.table, types, given)
+
     async def insert(
         self, table: str, data: dict[str, Any], *, created_by: str | None = None, conn: Any = None
     ) -> dict:
@@ -1097,6 +1161,7 @@ class PgDbProvider:
         clean = {k: v for k, v in data.items() if k not in _SYSTEM_COLUMN_NAMES}
         validation.validate_row(schema, clean)
         validation.validate_columns_known(schema, clean)
+        self._check_values(schema, [clean])
 
         async with self._conn_or(conn) as c:
             columns = list(clean.keys())
@@ -1136,6 +1201,7 @@ class PgDbProvider:
         clean = {k: v for k, v in data.items() if k not in _SYSTEM_COLUMN_NAMES}
         validation.validate_row(schema, clean)
         validation.validate_columns_known(schema, clean)
+        self._check_values(schema, [clean])
 
         async with self._conn_or(conn) as c:
             columns = list(clean.keys())
@@ -1244,6 +1310,7 @@ class PgDbProvider:
             validation.validate_row(schema, clean)
             validation.validate_columns_known(schema, clean)
             cleaned.append(clean)
+        self._check_values(schema, cleaned)
         generated = _generated_names(schema)
         for name in generated:
             # An auto-generated field that some rows give and others leave out: the others are empty cells.
@@ -1316,6 +1383,7 @@ class PgDbProvider:
             validation.validate_columns_known(schema, clean)
             ids.append(u["id"])
             cleaned.append(clean)
+        self._check_values(schema, cleaned)
         columns = self._require_homogeneous("update_many", [set(c) for c in cleaned])
         if updated_by is not None:
             columns = [*columns, "updated_by"]
@@ -1343,33 +1411,7 @@ class PgDbProvider:
             # physical type could be e.g. VARCHAR(8). Casting a business-key
             # string to ::UUID here would fail outright, so REFERENCE columns
             # go through the cross-schema-resolved type instead.
-            ref_columns = self.ref_columns()
-            # schema.all_fields() (system fields + business fields), not just
-            # schema.fields — `columns` can include "updated_by" (added just
-            # above whenever updated_by is not None) or, for a child table, a
-            # caller-supplied "parent" (it is not in
-            # _SYSTEM_COLUMN_NAMES, so it passes through as an ordinary caller
-            # column) — both are system_fields, not schema.fields, and
-            # a lookup miss here is a real KeyError, not a graceful fallback
-            # (confirmed live: bulk-editing rows through admin's Data Browser,
-            # the first real caller to pass updated_by through this path).
-            #
-            # REFERENCE_PK/REFERENCE_UUID (id/parent's own sentinel types,
-            # never real caller-facing "REFERENCE") aren't in fields.py's
-            # _SQL_TEMPLATES at all — f.sql_type() raises KeyError for them
-            # by design (ddl.py renders their DDL specially, by field id, and
-            # never calls sql_type() on them either). "id" itself never
-            # reaches this dict's callers (_SYSTEM_COLUMN_NAMES always strips
-            # it before `columns` is built), but "parent" legitimately can —
-            # both are plain UUID columns, same as ddl.py's own rendering.
-            def _cast_type(f) -> str:
-                if f.type == "REFERENCE":
-                    return ref_columns[(table, f.name)].sql_type
-                if f.type in ("REFERENCE_PK", "REFERENCE_UUID"):
-                    return "UUID"
-                return f.sql_type()
-
-            field_types = {f.name: _cast_type(f) for f in schema.all_fields() if f.is_column()}
+            field_types = self._column_types(schema)
             data_columns = ["_row_id", *columns]
             data_casts = ["uuid", *(field_types[col] for col in columns)]
             set_clause = ", ".join(f'"{col}" = data."{col}"' for col in columns)

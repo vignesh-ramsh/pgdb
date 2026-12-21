@@ -148,8 +148,11 @@ def test_switched_on_and_off_added_and_used(tmp_path, monkeypatch):
             async def conn_or(c):
                 yield c
 
+            types = SimpleNamespace(ref_columns=dict)
+            checker = SimpleNamespace(_column_types=lambda sc: PgDbProvider._column_types(types, sc))
             return SimpleNamespace(
                 schema=lambda t: schema,
+                _check_values=lambda sc, rows: PgDbProvider._check_values(checker, sc, rows),
                 _conn_or=conn_or,
                 _require_homogeneous=lambda label, ks: PgDbProvider._require_homogeneous(None, label, ks),
             )
