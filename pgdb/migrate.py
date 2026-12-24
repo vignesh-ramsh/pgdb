@@ -2942,7 +2942,11 @@ def migration_event_payload(
 async def emit_migration_event(name: str, payload: dict[str, Any]) -> dict[str, str]:
     """arc.events.emit, plus a log line per failed handler. Returns the
     {handler: "ok" | "error: ..."} map so a CLI can print a summary."""
-    results = await arc.events.emit(name, **payload)
+    # What the handlers write is saved here, not with the command or request that is migrating: that one's
+    # transaction would hold their rows locked while the schema change waits for the same tables.
+    in_transaction = getattr(getattr(arc, "relay", None), "run_in_transaction", None)
+    emit = lambda: arc.events.emit(name, **payload)  # noqa: E731
+    results = await (emit() if in_transaction is None else in_transaction(emit))
     for handler, outcome in results.items():
         if outcome != "ok":
             _logger.warning("%s handler %s: %s", name, handler, outcome)

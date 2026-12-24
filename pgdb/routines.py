@@ -29,10 +29,13 @@ Rules this module enforces:
   * A routine runs once. After it succeeds, a row in `_routines_history`
     records it together with the file's sha256; a later edit to an
     already-applied file is reported (status "changed") but NOT re-run.
-  * Each relay/pgdb call inside a routine commits on its own — there is no
-    routine-wide transaction. A routine that fails part-way is recorded as
-    NOT applied and will run again from the top, so a routine MUST be safe
-    to run again (upsert / exists-check, never a bare insert).
+  * Everything a routine writes through arc.relay is one transaction, and
+    so is the record that it ran: a routine that fails part-way leaves
+    nothing behind and runs again from the top next time. The exceptions
+    commit at once and stay: a write with `new_transaction=True` (use it per
+    batch in a backfill of a large table, so its rows are not locked for the
+    whole run) and anything done directly through arc.pgdb. A routine that
+    has either must be safe to run again (upsert / exists-check).
   * The first failure stops the run: later routines stay pending.
 """
 
@@ -49,6 +52,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
+
+import arc
 
 from . import introspect
 
@@ -195,15 +200,34 @@ def _load_run(routine: Routine) -> Callable[[], Awaitable[Any]]:
     return run
 
 
+_RECORD = (
+    "INSERT INTO _routines_history (plugin, name, duration, checksum) "
+    "VALUES ($1, $2, $3, $4) ON CONFLICT (plugin, name) DO NOTHING"
+)
+
+
 async def _record(conn: Any, routine: Routine, duration: float) -> None:
-    await conn.execute(
-        "INSERT INTO _routines_history (plugin, name, duration, checksum) "
-        "VALUES ($1, $2, $3, $4) ON CONFLICT (plugin, name) DO NOTHING",
-        routine.plugin,
-        routine.name,
-        duration,
-        routine.checksum,
-    )
+    await conn.execute(_RECORD, routine.plugin, routine.name, duration, routine.checksum)
+
+
+async def _run_and_record(conn: Any, routine: Routine, run: Callable[[], Any]) -> float:
+    """Runs one routine and records it, in one transaction when relay is there to give it one."""
+    started = time.perf_counter()
+    relay = getattr(arc, "relay", None)
+    in_transaction = getattr(relay, "run_in_transaction", None)
+    if in_transaction is None:
+        await run()
+        duration = time.perf_counter() - started
+        await _record(conn, routine, duration)
+        return duration
+
+    async def work() -> float:
+        await run()
+        duration = time.perf_counter() - started
+        await relay.sql(_RECORD, routine.plugin, routine.name, duration, routine.checksum)
+        return duration
+
+    return await in_transaction(work)
 
 
 async def run_pending(
@@ -214,7 +238,7 @@ async def run_pending(
     on_done: Callable[[Routine, float], None] | None = None,
 ) -> list[Routine]:
     """Runs `to_run` in order, recording each success in _routines_history
-    on `conn` (the caller's migration-lock connection). Stops at the first
+    (`conn`: the caller's migration-lock connection). Stops at the first
     failure by raising — routines before it stay recorded, it and the ones
     after it stay pending. Returns the routines that ran."""
     ran: list[Routine] = []
@@ -222,14 +246,11 @@ async def run_pending(
         run = _load_run(routine)
         if on_start is not None:
             on_start(routine)
-        started = time.perf_counter()
         try:
-            await run()
+            duration = await _run_and_record(conn, routine, run)
         except Exception as exc:  # noqa: BLE001 - re-raised as RoutineFailed, original chained
             _logger.exception("routine %s/%s failed", routine.plugin, routine.name)
             raise RoutineFailed(routine, exc) from exc
-        duration = time.perf_counter() - started
-        await _record(conn, routine, duration)
         ran.append(routine)
         if on_done is not None:
             on_done(routine, duration)
