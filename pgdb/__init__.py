@@ -83,6 +83,11 @@ _COMMAND_WORD = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 _logger = logging.getLogger("pgdb")
 
 
+#: How long a request waits for a free connection. Short, because with a frozen PostgreSQL every request waits this long
+#: before its 503; long enough to ride out a moment when all connections are busy.
+DEFAULT_POOL_ACQUIRE_TIMEOUT_MS = 2_000
+
+
 class PoolExhausted(TimeoutError):
     """No database connection became available: the pool is full and stayed full for
     `pgdb_pool_acquire_timeout_ms`, or PostgreSQL itself refused a new connection (it is
@@ -315,7 +320,7 @@ class PgDbProvider:
         *,
         slow_query_threshold_ms: int = 0,
         statement_timeout_ms: int = 30_000,
-        pool_acquire_timeout_ms: int = 10_000,
+        pool_acquire_timeout_ms: int = DEFAULT_POOL_ACQUIRE_TIMEOUT_MS,
         idle_in_transaction_timeout_ms: int = 60_000,
         timeouts_per_checkout: bool = False,
         client_query_timeout_ms: int | None = None,
@@ -896,7 +901,7 @@ class PgDbProvider:
     def acquire(self):
         """`async with arc.pgdb.acquire() as conn:` — one pooled connection.
 
-        Bounded by `pgdb_pool_acquire_timeout_ms` (default 10s, 0
+        Bounded by `pgdb_pool_acquire_timeout_ms` (default 2s, 0
         disables it) — asyncpg's own `Pool.acquire()` default is an
         UNBOUNDED wait, which turns ordinary pool contention into a
         silent, permanent hang the instant demand exceeds supply, rather
@@ -1706,9 +1711,10 @@ def register(kernel: Any) -> None:
     kernel.settings.declare(
         POOL_ACQUIRE_TIMEOUT_MS_KEY,
         type=int,
-        default=10_000,
+        default=DEFAULT_POOL_ACQUIRE_TIMEOUT_MS,
         doc="How long, in milliseconds, a request waits for a free database connection before giving up with an "
-        "error (default 10000, which is 10 seconds). 0 means wait for ever.",
+        "error (default 2000, which is 2 seconds). It is also how long requests wait when PostgreSQL has stopped "
+        "answering. 0 means wait for ever.",
         applies="restart",
     )
     kernel.settings.declare(
