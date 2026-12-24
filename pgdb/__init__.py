@@ -243,6 +243,12 @@ def _blank(value: Any) -> bool:
     return value is None or (isinstance(value, str) and not value.strip())
 
 
+def _records_who(schema: TableSchema, column: str, who: str | None) -> bool:
+    """Whether a write fills `column` ("created_by" / "updated_by") with `who`. Every normal and child table has both;
+    a `"system": true` table declares its own columns and may leave either out, and is then written without it."""
+    return who is not None and column in schema.columns_by_name
+
+
 def _generated_names(schema: TableSchema) -> set[str]:
     """The columns whose empty cell on an INSERT means "make one": the auto-generated UUID fields
     (Field.auto_generate). Their INSERT says DEFAULT there, so the column's own default fills it."""
@@ -1170,7 +1176,7 @@ class PgDbProvider:
 
         async with self._conn_or(conn) as c:
             columns = list(clean.keys())
-            if created_by is not None:
+            if _records_who(schema, "created_by", created_by):
                 columns.append("created_by")
                 clean = {**clean, "created_by": created_by}
             generated = _generated_names(schema)
@@ -1210,7 +1216,7 @@ class PgDbProvider:
 
         async with self._conn_or(conn) as c:
             columns = list(clean.keys())
-            if updated_by is not None:
+            if _records_who(schema, "updated_by", updated_by):
                 columns.append("updated_by")
                 clean = {**clean, "updated_by": updated_by}
             if not columns:
@@ -1323,7 +1329,7 @@ class PgDbProvider:
                 for clean in cleaned:
                     clean.setdefault(name, None)
         columns = self._require_homogeneous("insert_many", [set(c) for c in cleaned])
-        if created_by is not None:
+        if _records_who(schema, "created_by", created_by):
             columns = [*columns, "created_by"]
             cleaned = [{**c, "created_by": created_by} for c in cleaned]
 
@@ -1390,7 +1396,7 @@ class PgDbProvider:
             cleaned.append(clean)
         self._check_values(schema, cleaned)
         columns = self._require_homogeneous("update_many", [set(c) for c in cleaned])
-        if updated_by is not None:
+        if _records_who(schema, "updated_by", updated_by):
             columns = [*columns, "updated_by"]
             cleaned = [{**c, "updated_by": updated_by} for c in cleaned]
         if not columns:

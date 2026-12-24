@@ -223,3 +223,26 @@ async def test_a_fault_in_the_query_itself_is_not_blamed_on_the_caller(tmp_path)
         with pytest.raises(asyncpg.DivisionByZeroError) as caught:
             await db.fetch("SELECT 1 / $1::int", 0)
         assert not hasattr(caught.value, "http_status")
+
+
+@needs_db
+async def test_a_table_without_the_who_columns_is_still_written_by_a_named_user(tmp_path):
+    """relay names a user (or a job) on every write. A system table declares its own columns and may have neither
+    `created_by` nor `updated_by`: naming one there failed every import and export job."""
+    fields = [{"id": "AA00", "name": "id", "type": "UUID", "primary_key": True}, {"id": "AA01", "name": "name", "type": "STRING", "length": 20}]
+    who = [{"id": "AA02", "name": "created_by", "type": "STRING", "length": 50}]
+    async with provider(tmp_path) as db:
+        (tmp_path / "more").mkdir()
+        (tmp_path / "more" / "_bare.json").write_text(json.dumps({"system": True, "fields": fields}))
+        (tmp_path / "more" / "_made.json").write_text(json.dumps({"system": True, "fields": fields + who}))
+        db.register_model(tmp_path / "more")
+        async with db.acquire() as conn:
+            await migrate.apply_plan(conn, await migrate.build_plan(conn, db.schemas(), db.patches()), reference="more")
+        for table in ("_bare", "_made", "item"):
+            one = await db.insert(table, {"name": "a"}, created_by="ann")
+            two, _three = await db.insert_many(table, [{"name": "b"}, {"name": "c"}], created_by="ann")
+            changed = await db.update(table, one["id"], {"name": "A"}, updated_by="bob")
+            [many] = await db.update_many(table, [{"id": two["id"], "data": {"name": "B"}}], updated_by="bob")
+            assert (changed["name"], many["name"]) == ("A", "B")
+            assert [row.get("created_by") for row in (one, two)] == [None if table == "_bare" else "ann"] * 2
+            assert [row.get("updated_by") for row in (changed, many)] == ["bob" if table == "item" else None] * 2
