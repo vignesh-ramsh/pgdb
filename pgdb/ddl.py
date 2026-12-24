@@ -315,6 +315,14 @@ def trigger_attach_sql(table: str) -> list[str]:
 # indexes are tracked in their own table, _index_registry (below), not in a
 # _field_registry column.
 # ------------------------------------------------------------------------ #
+#: Finds the `_trash` entry of a given deleted row. Admin asks for it after every delete (the undo id); without
+#: this index each delete read the whole of `_trash`, so deletes got slower the more had ever been deleted.
+TRASH_ROW_INDEX = "idx_trash_row_id"
+TRASH_ROW_INDEX_SQL = (
+    f'CREATE INDEX IF NOT EXISTS "{TRASH_ROW_INDEX}" ON _trash ("table", (snapshot->>\'id\'), id DESC) '
+    "WHERE drop_type = 'Row' AND restored_at IS NULL"
+)
+
 BOOTSTRAP_STRUCTURAL_SQL: list[str] = [
     "CREATE EXTENSION IF NOT EXISTS pgcrypto",
     # -- _patch_history: durable per-table audit log of every applied schema
@@ -382,6 +390,7 @@ BOOTSTRAP_STRUCTURAL_SQL: list[str] = [
         restored_at  TIMESTAMPTZ
     )
     """,
+    TRASH_ROW_INDEX_SQL,
     # -- _unique_together: "the composite-unique groups as of the last
     # successful migration" — the registry pgdb.migrate diffs a schema's
     # declared unique_together list against, the same role _field_registry

@@ -2137,6 +2137,21 @@ async def _build_plan(
                 destructive=False,
             )
         )
+    else:
+        # A project bootstrapped before this index existed never re-runs the structural SQL, so it is planned here.
+        # An invalid one (a CONCURRENTLY build that failed halfway) is built again.
+        live_idx = await introspect.live_index(conn, ddl.TRASH_ROW_INDEX)
+        if live_idx is None or not live_idx["valid"]:
+            drop = [f'DROP INDEX IF EXISTS "{ddl.TRASH_ROW_INDEX}"'] if live_idx else []
+            plan.ops.append(
+                Op(
+                    kind="create_index",
+                    table="_trash",
+                    plugin="pgdb",
+                    description=f'_trash: CREATE INDEX "{ddl.TRASH_ROW_INDEX}" (table, deleted row id)',
+                    sql=[*drop, ddl.TRASH_ROW_INDEX_SQL],
+                )
+            )
 
     patches, child_warnings = prune_unresolved_patch_children(schemas, patches)
     plan.warnings.extend(child_warnings)
