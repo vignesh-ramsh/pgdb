@@ -1778,6 +1778,7 @@ def register(kernel: Any) -> None:
             f"'{DSN_KEY}' is not set. Run: "
             f"arc settings set {DSN_KEY} postgresql://user:pass@host:5432/dbname --secret"
         )
+    arc.guard.allow("pgdb", [dsn])
 
     min_size = kernel.settings.get(POOL_MIN_SIZE_KEY)
     # Which kind of process is this, and what pool should it have? An operator's per-role setting
