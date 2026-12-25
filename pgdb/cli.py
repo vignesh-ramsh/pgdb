@@ -20,6 +20,7 @@ import os
 import shutil
 import time
 import warnings
+from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import quote_plus, unquote, urlparse
 
@@ -894,14 +895,8 @@ def clear(
     console.print("[bold green]Clear complete.[/bold green]")
 
 
-def _pg_connection_args(dsn: str) -> tuple[list[str], str, dict[str, str]]:
-    """(connection args, dbname, environment) for pg_dump / pg_restore: the password goes in the
-    child's environment, not argv. See pgdb.dump.connection_args, which `arc backup` shares."""
-    return pgdump.connection_args(dsn)
-
-
 # ------------------------------------------------------------------------ #
-# backup / restore — shell out to pg_dump/pg_restore, same "real client
+# backup / restore — pg_dump/pg_restore (pgdb.dump), same "real client
 # tool, not a reimplementation" philosophy as `connect` above. Scoped
 # optionally to one plugin (every table it owns) or one table.
 # ------------------------------------------------------------------------ #
@@ -916,29 +911,16 @@ def backup(
     """pg_dump the database (or a subset of it) into backups/. Plain pg_dump output (NOT encrypted): for a
     full, encrypted backup of the project use `arc backup`."""
     root = _root_or_exit()
-    if shutil.which("pg_dump") is None:
-        err_console.print("`pg_dump` was not found on PATH. Install the PostgreSQL client tools.")
-        raise typer.Exit(code=1)
-
     dsn = _dsn()
     if out is None:
         import datetime as dt
 
         ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M%S")
         out = root / "backups" / f"pgdb-{ts}.dump"
-    # A dump holds every row, password hashes included: its folder and the file are the owner's alone,
-    # and the file is made so BEFORE pg_dump opens it (it keeps the mode it finds).
+    # A dump holds every row, password hashes included: its folder and the file are the owner's alone.
     permissions.create_private_dir(out.parent)
-    permissions.ensure_private_file(out)
-
-    conn_args, dbname, env = _pg_connection_args(dsn)
-    argv = ["pg_dump", "-Fc", "-f", str(out), *conn_args, dbname]
-    tables = _tables_for_scope(root, plugin, table)
-    for t in tables:
-        argv += ["-t", t]
-
-    console.print(f"[dim]$ {' '.join(argv)}[/dim]")
-    _run_client_tool(argv, env, "pg_dump")
+    with _dump_errors():
+        pgdump.dump(dsn, out, tables=_tables_for_scope(root, plugin, table))
     console.print(f"[bold green]Backup written to {out}[/bold green]")
 
 
@@ -948,35 +930,25 @@ def restore(
     plugin: str = typer.Option(None, "-p", "--plugin", help="Only restore this plugin's tables."),
     table: str = typer.Option(None, "-t", "--table", help="Only restore this one table."),
 ) -> None:
-    """pg_restore a dump produced by `arc pgdb backup`."""
+    """pg_restore a dump produced by `arc pgdb backup`: whole, or not at all when something is in the way. With
+    -t / -p only those tables, each with its keys, indexes and triggers."""
     root = _root_or_exit()
-    if shutil.which("pg_restore") is None:
-        err_console.print(
-            "`pg_restore` was not found on PATH. Install the PostgreSQL client tools."
-        )
-        raise typer.Exit(code=1)
     if not dump_file.exists():
         err_console.print(f"{dump_file} does not exist.")
         raise typer.Exit(code=1)
 
-    dsn = _dsn()
-    conn_args, dbname, env = _pg_connection_args(dsn)
-    argv = ["pg_restore", *conn_args, "-d", dbname, "--clean", "--if-exists"]
-    tables = _tables_for_scope(root, plugin, table)
-    for t in tables:
-        argv += ["-t", t]
-    argv.append(str(dump_file))
-
-    console.print(f"[dim]$ {' '.join(argv)}[/dim]")
-    _run_client_tool(argv, env, "pg_restore")
+    with _dump_errors():
+        left_alone = pgdump.restore(_dsn(), dump_file, tables=_tables_for_scope(root, plugin, table))
+    if left_alone:
+        console.print(f"[yellow]Not in this dump, so left as they are: {escape(', '.join(left_alone))}[/yellow]")
     console.print("[bold green]Restore complete.[/bold green]")
 
 
-def _run_client_tool(argv: list[str], env: dict[str, str], what: str) -> None:
-    """Run pg_dump or pg_restore. When it fails, print what the tool said (with a hint for the usual cause, a client
-    older than the server) and exit 1, the same message `arc backup` gives, instead of a Python traceback."""
+@contextlib.contextmanager
+def _dump_errors() -> Iterator[None]:
+    """When pg_dump or pg_restore fails: print what it said and exit 1, the same message `arc backup` gives."""
     try:
-        pgdump._run(argv, env, what)
+        yield
     except pgdump.DumpError as exc:
         err_console.print(escape(str(exc)))
         raise typer.Exit(code=1) from None
@@ -986,8 +958,11 @@ def _tables_for_scope(root: Path, plugin: str | None, table: str | None) -> list
     if table:
         return [table]
     if plugin:
-        provider = _boot()
-        return [s.table for s in provider.schemas() if s.plugin == plugin]
+        tables = [s.table for s in _boot().schemas() if s.plugin == plugin]
+        if not tables:  # an empty list would mean the whole database
+            err_console.print(f"No schemas registered for plugin '{escape(plugin)}'.")
+            raise typer.Exit(code=1)
+        return tables
     return []
 
 

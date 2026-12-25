@@ -47,14 +47,57 @@ def test_a_file_that_is_not_a_dump_changes_nothing(project, tmp_path):
     assert project.database_content() == before
 
 
-@pytest.mark.xfail(strict=True, reason="known bug: pg_restore -t leaves out the table's keys, indexes and triggers")
 @pytest.mark.parametrize("scope", [["--table", "trialorder"], ["--plugin", "trial"]], ids=["one table", "one plugin"])
 def test_part_of_a_whole_dump_comes_back_complete(project, tmp_path, scope):
     dump = str(tmp_path / "a.dump")
     before = project.database_content()
     project.arc("pgdb", "backup", "--out", dump)
-    try:
-        project.arc("pgdb", "restore", dump, *scope)
-        assert sorted(set(before) ^ set(project.database_content())) == []
-    finally:
-        project.arc("pgdb", "restore", dump)
+    damage(project)
+    project.sql("INSERT INTO _trash (\"table\", drop_type, snapshot) VALUES ('kept', 'Row', '{}')")
+    project.arc("pgdb", "restore", dump, *scope)
+    left = set(before) ^ set(project.database_content())
+    assert len(left) == 1 and "kept" in left.pop()  # the rest of the database is not touched
+    project.sql("DELETE FROM _trash")
+
+
+@pytest.mark.parametrize(
+    ("options", "reason"),
+    [
+        (["--table", "trialnote"], "links to a table that is"),  # trialline does
+        (["--table", "nothing"], "does not hold nothing"),
+        (["--plugin", "nothing"], "No schemas registered"),
+    ],
+    ids=["another table links to it", "no such table", "no such plugin"],
+)
+def test_a_refused_restore_changes_nothing(project, tmp_path, options, reason):
+    dump = str(tmp_path / "a.dump")
+    project.arc("pgdb", "backup", "--out", dump)
+    project.sql("UPDATE trialorder SET customer = 'later' WHERE number = 'order3'")
+    before = project.database_content()
+    output = project.arc("pgdb", "restore", dump, *options, fails=True)
+    assert reason in " ".join(output.split()), output
+    assert project.database_content() == before
+
+
+def test_an_extension_is_left_alone(project, tmp_path):
+    """It often belongs to an administrator, and then dropping it fails."""
+    dump = str(tmp_path / "a.dump")
+    project.sql("CREATE EXTENSION IF NOT EXISTS pgcrypto")
+    project.arc("pgdb", "backup", "--out", dump)
+    before = project.sql("SELECT oid FROM pg_extension WHERE extname = 'pgcrypto'")
+    project.arc("pgdb", "restore", dump)
+    assert project.sql("SELECT oid FROM pg_extension WHERE extname = 'pgcrypto'") == before
+
+
+def test_tools_that_are_too_old_come_first_on_the_path(project, tmp_path):
+    for name in ("pg_dump", "pg_restore"):
+        (tmp_path / name).write_text(f"#!/bin/sh\necho '{name} (PostgreSQL) 9.6.1'\n[ \"$1\" = --version ]\n")
+        (tmp_path / name).chmod(0o755)
+    path = {"PATH": f"{tmp_path}:{project.env['PATH']}"}
+    project.arc("pgdb", "backup", "--out", str(tmp_path / "a.dump"), **path)
+    project.arc("pgdb", "restore", str(tmp_path / "a.dump"), **path)
+
+
+def test_a_failed_backup_leaves_no_file(project, tmp_path):
+    project.arc("pgdb", "backup", "--table", "nothing", "--out", str(tmp_path / "a.dump"), fails=True)
+    assert list(tmp_path.iterdir()) == []
