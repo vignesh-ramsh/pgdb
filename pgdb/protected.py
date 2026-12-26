@@ -12,7 +12,7 @@ managed only through its plugin's own screens and API could be pointed at direct
 The rule: a protected table can be referenced ONLY by a schema or patch of the plugin that owns it
 (authn's `_sessions.user` -> `_users`; admin's `_data_import_row.job` -> `_data_import_export_job`).
 Any other plugin is refused. To keep a person, a role or a job against a row of its own, a table stores a plain value
-(an email in a STRING field, an id in a UUID field), which carries no foreign key.
+(a username in a STRING field, an id in a UUID field), which carries no foreign key.
 
 Enforced twice, so the problem shows early and cannot slip past:
   * when a schema or patch FILE is loaded (pgdb.model) — the Schema Builder's save and the CLI both stop here;
@@ -74,5 +74,5 @@ def reference_refusal(plugin: str, target: str) -> str | None:
     return (
         f"a REFERENCE cannot point at '{target}': it is a table {owner} keeps for itself, and only {owner}'s own "
         f"schemas may reference it. To keep a value that matches a row there, store it in a plain field instead "
-        f"(an email in a STRING field, an id in a UUID field)."
+        f"(a username in a STRING field, an id in a UUID field)."
     )

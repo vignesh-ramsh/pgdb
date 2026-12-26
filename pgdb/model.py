@@ -146,7 +146,7 @@ NORMAL_SYSTEM_FIELDS = [
     Field(id="_id", name="id", type="REFERENCE_PK"),  # rendered specially, see ddl.py
     Field(id="_created_at", name="created_at", type="DATETIME"),
     Field(id="_updated_at", name="updated_at", type="DATETIME"),
-    # created_by/updated_by hold the acting user's EMAIL (a plain TEXT
+    # created_by/updated_by hold the acting user's USERNAME (a plain TEXT
     # column, rendered specially in ddl.py) — readable without a join, and
     # pgdb never has to know a "users" table exists (§3.3). TEXT is a real
     # canonical type here (not a REFERENCE_* sentinel) so the Query Engine
