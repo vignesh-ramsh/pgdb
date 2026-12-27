@@ -57,7 +57,7 @@ def _system_column_sql(f: Field, *, parent_tables: Sequence[str] = ()) -> str:
     if f.id in ("_created_at", "_updated_at"):
         return f'"{f.name}" TIMESTAMPTZ NOT NULL DEFAULT now()'
     if f.id in ("_created_by", "_updated_by"):
-        # Stores the acting user's EMAIL, not a UUID — readable without a
+        # Stores the acting user's USERNAME, not a UUID — readable without a
         # join to whatever users table (if any) exists. Nullable, no FK —
         # pgdb doesn't know a "users" table exists (§3.3), which is also
         # exactly why a UUID here was never resolvable at the pgdb layer.

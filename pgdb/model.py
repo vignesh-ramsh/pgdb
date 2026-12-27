@@ -166,7 +166,7 @@ CHILD_SYSTEM_FIELDS = [
     # created_by/updated_by track who created/last-touched THIS child row
     # specifically — independent of the parent row's own created_by/updated_by,
     # exactly the same per-row semantics NORMAL_SYSTEM_FIELDS already has above
-    # (the acting user's email, TEXT). No inheritance from the parent happens
+    # (the acting user's username, TEXT). No inheritance from the parent happens
     # anywhere; a child row's audit fields have only ever meant "this row."
     Field(id="_created_by", name="created_by", type="TEXT"),
     Field(id="_updated_by", name="updated_by", type="TEXT"),
