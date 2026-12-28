@@ -154,7 +154,6 @@ def test_switched_on_and_off_added_and_used(tmp_path, monkeypatch):
                 schema=lambda t: schema,
                 _check_values=lambda sc, rows: PgDbProvider._check_values(checker, sc, rows),
                 _conn_or=conn_or,
-                _require_homogeneous=lambda label, ks: PgDbProvider._require_homogeneous(None, label, ks),
             )
 
         async def insert(schema, data):

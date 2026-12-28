@@ -256,13 +256,22 @@ def _generated_names(schema: TableSchema) -> set[str]:
     return {f.name for f in schema.fields if f.auto_generate}
 
 
+def _insert_values(schema: TableSchema, data: dict[str, Any]) -> dict[str, Any]:
+    """What an INSERT writes for one row. The system columns are the database's own. An empty value for a column that
+    has a default (a declared one, or an auto-generated UUID) is left out, so that the default fills the column."""
+    fills_itself = {f.name for f in schema.fields if f.auto_generate or f.default is not None}
+    return {
+        k: v for k, v in data.items() if k not in _SYSTEM_COLUMN_NAMES and not (k in fills_itself and _blank(v))
+    }
+
+
 def _chunk_rows(rows: list, params_per_row: int) -> list[list]:
     """Splits `rows` into groups that each stay under _MAX_BIND_PARAMS once
     multiplied by `params_per_row` — insert_many/update_many run one SQL
     statement per group instead of one for the whole call, transparently:
     a caller never needs to know this limit exists, or compute chunk sizes
     itself. `params_per_row` is always >= 1 by the time either caller
-    reaches this (a homogeneous row always has at least one column)."""
+    reaches this."""
     chunk_size = max(1, _MAX_BIND_PARAMS // params_per_row)
     return [rows[i : i + chunk_size] for i in range(0, len(rows), chunk_size)]
 
@@ -1173,29 +1182,20 @@ class PgDbProvider:
     ) -> dict:
         schema = self.schema(table)
         table = schema.table
-        clean = {k: v for k, v in data.items() if k not in _SYSTEM_COLUMN_NAMES}
+        clean = _insert_values(schema, data)
         validation.validate_row(schema, clean)
         validation.validate_columns_known(schema, clean)
         self._check_values(schema, [clean])
 
         async with self._conn_or(conn) as c:
-            columns = list(clean.keys())
             if _records_who(schema, "created_by", created_by):
-                columns.append("created_by")
                 clean = {**clean, "created_by": created_by}
-            generated = _generated_names(schema)
-            params: list[Any] = []
-            cells: list[str] = []
-            for col in columns:
-                if col in generated and _blank(clean[col]):
-                    cells.append("DEFAULT")
-                else:
-                    params.append(clean[col])
-                    cells.append(f"${len(params)}")
-            col_list = ", ".join(f'"{c}"' for c in columns)
-            query = f'INSERT INTO "{table}" ({col_list}) VALUES ({", ".join(cells)}) RETURNING *'
+            col_list = ", ".join(f'"{col}"' for col in clean)
+            cells = ", ".join(f"${i}" for i in range(1, len(clean) + 1))
+            values = f"({col_list}) VALUES ({cells})" if clean else "DEFAULT VALUES"
+            query = f'INSERT INTO "{table}" {values} RETURNING *'
             try:
-                return _as_dict(await c.fetchrow(query, *params))
+                return _as_dict(await c.fetchrow(query, *clean.values()))
             except asyncpg.ForeignKeyViolationError as exc:
                 raise validation.friendly_fk_error(exc, table=table) from exc
             except asyncpg.UniqueViolationError as exc:
@@ -1289,27 +1289,11 @@ class PgDbProvider:
     # update_many wrap these with per-row hooks (see relay's own module
     # docstring on why per-row, not per-batch).
     #
-    # Deliberate constraint: every row/entry in one batch call must
-    # provide the SAME set of fields. This isn't a shortcut — it avoids a
-    # real correctness trap: a multi-row VALUES(...) list needs one fixed
-    # column list, so a row missing a field would need either (a) an
-    # explicit NULL, which would silently override that column's DB
-    # DEFAULT for just that row, or (b) a second differently-shaped SQL
-    # statement per distinct field-set. Neither is worth the complexity
-    # for a first cut — callers with heterogeneous rows split the batch.
+    # Rows in one batch may have different fields. An insert lists every field
+    # any row has and says DEFAULT where a row has none; an update writes the
+    # rows with the same fields together, so no row has a field touched that
+    # its own data did not have.
     # ------------------------------------------------------------------ #
-    def _require_homogeneous(self, label: str, key_sets: list[set[str]]) -> list[str]:
-        if not key_sets:
-            return []
-        columns = key_sets[0]
-        for i, keys in enumerate(key_sets):
-            if keys != columns:
-                raise ValueError(
-                    f"{label} requires every row to provide the same fields — "
-                    f"row 0 has {sorted(columns)}, row {i} has {sorted(keys)}."
-                )
-        return sorted(columns)
-
     async def insert_many(
         self,
         table: str,
@@ -1324,21 +1308,17 @@ class PgDbProvider:
         table = schema.table
         cleaned = []
         for data in rows:
-            clean = {k: v for k, v in data.items() if k not in _SYSTEM_COLUMN_NAMES}
+            clean = _insert_values(schema, data)
             validation.validate_row(schema, clean)
             validation.validate_columns_known(schema, clean)
             cleaned.append(clean)
         self._check_values(schema, cleaned)
-        generated = _generated_names(schema)
-        for name in generated:
-            # An auto-generated field that some rows give and others leave out: the others are empty cells.
-            if any(name in clean for clean in cleaned):
-                for clean in cleaned:
-                    clean.setdefault(name, None)
-        columns = self._require_homogeneous("insert_many", [set(c) for c in cleaned])
         if _records_who(schema, "created_by", created_by):
-            columns = [*columns, "created_by"]
             cleaned = [{**c, "created_by": created_by} for c in cleaned]
+        # One column list for the statement: every field any row has. A row without one says DEFAULT there, so it
+        # gets what a single insert() of that row would get.
+        columns = list(dict.fromkeys(col for clean in cleaned for col in clean))
+        columns = columns or [next(iter(schema.columns_by_name))]  # every row empty: one DEFAULT cell each
 
         async with self._conn_or(conn) as c:
             col_list = ", ".join(f'"{col}"' for col in columns)
@@ -1359,11 +1339,11 @@ class PgDbProvider:
                         for clean in chunk:
                             cells: list[str] = []
                             for col in columns:
-                                if col in generated and _blank(clean[col]):
-                                    cells.append("DEFAULT")
-                                else:
+                                if col in clean:
                                     params.append(clean[col])
                                     cells.append(f"${len(params)}")
+                                else:
+                                    cells.append("DEFAULT")
                             value_rows.append(f"({', '.join(cells)})")
                         query = (
                             f'INSERT INTO "{table}" ({col_list}) VALUES {", ".join(value_rows)} '
@@ -1386,9 +1366,8 @@ class PgDbProvider:
         updated_by: str | None = None,
         conn: Any = None,
     ) -> list[dict]:
-        """`updates` is `[{"id": ..., "data": {...}}, ...]` — every entry's
-        `data` must update the same fields, same homogeneity rule as
-        insert_many."""
+        """`updates` is `[{"id": ..., "data": {...}}, ...]`. Each entry changes the fields its own `data` has, and no
+        others, so entries may differ: those with the same fields are written by one statement."""
         if not updates:
             return []
         schema = self.schema(table)
@@ -1403,70 +1382,80 @@ class PgDbProvider:
             ids.append(u["id"])
             cleaned.append(clean)
         self._check_values(schema, cleaned)
-        columns = self._require_homogeneous("update_many", [set(c) for c in cleaned])
         if _records_who(schema, "updated_by", updated_by):
-            columns = [*columns, "updated_by"]
             cleaned = [{**c, "updated_by": updated_by} for c in cleaned]
-        if not columns:
-            # Same empty-SET guard as update() above — return the current
-            # rows unchanged rather than rendering invalid SQL.
-            return await self.get_many(table, ids, conn=conn)
+        by_fields: dict[tuple[str, ...], list[tuple[UUID, dict]]] = {}
+        for row_id, clean in zip(ids, cleaned):
+            by_fields.setdefault(tuple(sorted(clean)), []).append((row_id, clean))
 
         async with self._conn_or(conn) as c:
-            # Every value in an anonymous VALUES(...) list needs an explicit
-            # cast — Postgres plans a prepared statement before it ever sees
-            # the actual parameter values, so it can't infer "this matches
-            # the numeric salary column" on its own; it silently falls back
-            # to `text`, and every later reference to that column (in WHERE,
-            # in SET) fails with a type mismatch. Casting per-value here,
-            # right where each one enters the query, is what actually fixes
-            # it — casting only the WHERE/SET reference isn't enough once a
-            # second, differently-typed column is involved.
-            #
-            # f.sql_type() itself is wrong for a REFERENCE field whose
-            # target_field points at a non-"id" column — it always returns
-            # "UUID" (Field.sql_type() only knows what ONE field alone can
-            # determine; see its docstring), but such a field's real
-            # physical type could be e.g. VARCHAR(8). Casting a business-key
-            # string to ::UUID here would fail outright, so REFERENCE columns
-            # go through the cross-schema-resolved type instead.
-            field_types = self._column_types(schema)
-            data_columns = ["_row_id", *columns]
-            data_casts = ["uuid", *(field_types[col] for col in columns)]
-            set_clause = ", ".join(f'"{col}" = data."{col}"' for col in columns)
-            data_col_list = ", ".join(f'"{col}"' for col in data_columns)
-            # See insert_many's own comment on c.transaction() here — same
-            # savepoint-when-nested, real-transaction-when-standalone
-            # reasoning, needed here for the exact same _chunk_rows() split.
+            # See insert_many's own comment on c.transaction() here.
             async with c.transaction():
                 results: list[dict] = []
-                try:
-                    for chunk in _chunk_rows(list(zip(ids, cleaned)), len(data_columns)):
-                        value_rows, params, pi = [], [], 1
-                        for row_id, clean in chunk:
-                            values = [row_id, *(clean[col] for col in columns)]
-                            value_rows.append(
-                                "("
-                                + ", ".join(
-                                    f"${pi + j}::{data_casts[j]}" for j in range(len(data_columns))
-                                )
-                                + ")"
-                            )
-                            params.extend(values)
-                            pi += len(data_columns)
-                        query = (
-                            f'UPDATE "{table}" SET {set_clause} '
-                            f"FROM (VALUES {', '.join(value_rows)}) AS data({data_col_list}) "
-                            f'WHERE "{table}".id = data._row_id RETURNING "{table}".*'
-                        )
-                        results.extend(_as_dicts(await c.fetch(query, *params)))
-                except asyncpg.ForeignKeyViolationError as exc:
-                    raise validation.friendly_fk_error(exc, table=table) from exc
-                except asyncpg.UniqueViolationError as exc:
-                    raise validation.friendly_unique_error(exc, table=table) from exc
-                except asyncpg.NotNullViolationError as exc:
-                    raise validation.friendly_not_null_error(exc, table=table) from exc
+                for columns, rows in by_fields.items():
+                    if not columns:
+                        # Same empty-SET guard as update() above — return the current
+                        # rows unchanged rather than rendering invalid SQL.
+                        results.extend(await self.get_many(table, [row_id for row_id, _ in rows], conn=c))
+                    else:
+                        results.extend(await self._update_same_fields(c, schema, columns, rows))
                 return results
+
+    async def _update_same_fields(
+        self, c: Any, schema: TableSchema, columns: tuple[str, ...], rows: list[tuple[UUID, dict]]
+    ) -> list[dict]:
+        """update_many()'s statement, for rows that all change the fields in `columns`."""
+        table = schema.table
+        # Every value in an anonymous VALUES(...) list needs an explicit
+        # cast — Postgres plans a prepared statement before it ever sees
+        # the actual parameter values, so it can't infer "this matches
+        # the numeric salary column" on its own; it silently falls back
+        # to `text`, and every later reference to that column (in WHERE,
+        # in SET) fails with a type mismatch. Casting per-value here,
+        # right where each one enters the query, is what actually fixes
+        # it — casting only the WHERE/SET reference isn't enough once a
+        # second, differently-typed column is involved.
+        #
+        # f.sql_type() itself is wrong for a REFERENCE field whose
+        # target_field points at a non-"id" column — it always returns
+        # "UUID" (Field.sql_type() only knows what ONE field alone can
+        # determine; see its docstring), but such a field's real
+        # physical type could be e.g. VARCHAR(8). Casting a business-key
+        # string to ::UUID here would fail outright, so REFERENCE columns
+        # go through the cross-schema-resolved type instead.
+        field_types = self._column_types(schema)
+        data_columns = ["_row_id", *columns]
+        data_casts = ["uuid", *(field_types[col] for col in columns)]
+        set_clause = ", ".join(f'"{col}" = data."{col}"' for col in columns)
+        data_col_list = ", ".join(f'"{col}"' for col in data_columns)
+        results: list[dict] = []
+        try:
+            for chunk in _chunk_rows(rows, len(data_columns)):
+                value_rows, params, pi = [], [], 1
+                for row_id, clean in chunk:
+                    values = [row_id, *(clean[col] for col in columns)]
+                    value_rows.append(
+                        "("
+                        + ", ".join(
+                            f"${pi + j}::{data_casts[j]}" for j in range(len(data_columns))
+                        )
+                        + ")"
+                    )
+                    params.extend(values)
+                    pi += len(data_columns)
+                query = (
+                    f'UPDATE "{table}" SET {set_clause} '
+                    f"FROM (VALUES {', '.join(value_rows)}) AS data({data_col_list}) "
+                    f'WHERE "{table}".id = data._row_id RETURNING "{table}".*'
+                )
+                results.extend(_as_dicts(await c.fetch(query, *params)))
+        except asyncpg.ForeignKeyViolationError as exc:
+            raise validation.friendly_fk_error(exc, table=table) from exc
+        except asyncpg.UniqueViolationError as exc:
+            raise validation.friendly_unique_error(exc, table=table) from exc
+        except asyncpg.NotNullViolationError as exc:
+            raise validation.friendly_not_null_error(exc, table=table) from exc
+        return results
 
     async def soft_delete_many(
         self, table: str, ids: list[UUID], *, deleted_by: str | None = None, conn: Any = None
