@@ -630,10 +630,9 @@ class PgDbProvider:
         try:
             base = self._by_table[table]
         except KeyError:
-            raise SchemaError(
-                f"no registered schema for table '{table}' "
-                f"(registered: {sorted(self._by_table) or 'none'})."
-            ) from None
+            # Only the name that was asked for, never the tables there are: this text can reach a browser.
+            hint = " Table names are lower-case." if table != table.lower() else ""
+            raise SchemaError(f"Unknown table '{table}'.{hint}") from None
         patch_fields = [f for p in self._patches if p.table == table for f in p.fields]
         if not patch_fields:
             result = base

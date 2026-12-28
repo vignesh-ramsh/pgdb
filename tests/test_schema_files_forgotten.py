@@ -36,6 +36,13 @@ def test_a_forgotten_schema_file_stops_resolving_here_at_once(tmp_path):
         provider.schema("alpha")  # what the Data Browser's reads and writes ask first
 
 
+@pytest.mark.parametrize(("name", "message"), [("gamma", "Unknown table 'gamma'."), ("Alpha", "Unknown table 'Alpha'. Table names are lower-case.")])
+def test_an_unknown_table_is_refused_without_naming_the_others(tmp_path, name, message):
+    with pytest.raises(SchemaError) as exc:
+        _provider(tmp_path).schema(name)
+    assert str(exc.value) == message
+
+
 def test_a_forgotten_patch_file_stops_adding_its_columns(tmp_path):
     provider = _provider(tmp_path)
     assert [p.table for p in provider.patches()] == ["alpha"]
