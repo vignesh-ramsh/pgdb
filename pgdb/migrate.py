@@ -65,7 +65,7 @@ import arc
 import asyncpg
 
 from . import ddl, introspect, protected
-from .fields import Field, FieldError
+from .fields import Field, FieldError, to_table_name
 from .model import SchemaError, TableSchema, load_schemas_dir
 
 _logger = logging.getLogger("pgdb")
@@ -333,10 +333,17 @@ def refuse_patches_on_own_tables(schemas: list[TableSchema], patches: list[Table
 # Ordering + relational resolution — schemas only; patches never create a
 # table or own a child, so they never participate in this.
 # ------------------------------------------------------------------------ #
+def schemas_by_table(schemas: list[TableSchema]) -> dict[str, TableSchema]:
+    """Every schema by the name a field's `target` finds it by: its table name (Field.target is converted to one
+    when the file is read, so "PaymentEntry" and "paymententry" are the same target)."""
+    by_file = {to_table_name(s.source_path.stem): s for s in schemas}  # a "_x" file that is not a system table
+    return {**by_file, **{s.table: s for s in schemas}}
+
+
 def _resolve_child_parents(
     schemas: list[TableSchema], patches: list[TableSchema] | None = None
 ) -> dict[str, list[str]]:
-    """Which tables each child schema belongs to: {child_schema_stem: sorted names of its parent tables}.
+    """Which tables each child table belongs to: {child table: sorted names of its parent tables}.
 
     A parent table is one with a TABLE field that targets the child. A child table may have no parent at all (a
     TABLE field can only point at a schema that exists, so the child is made first), one, or several; the only thing
@@ -352,12 +359,12 @@ def _resolve_child_parents(
     completely silent no-op: no column, no FK, no error, no warning. A
     plugin author who simply forgot `"child": true` on the target got a
     schema that parsed fine and a relationship that did nothing."""
-    by_stem = {s.source_path.stem: s for s in schemas}
-    links: dict[str, list[tuple[str, str]]] = {}  # child stem -> [(parent table, TABLE field name)]
+    by_name = schemas_by_table(schemas)
+    links: dict[str, list[tuple[str, str]]] = {}  # child table -> [(parent table, TABLE field name)]
     # A TABLE field in a PATCH gives the patched table a child table too.
     for s in [*schemas, *(patches or [])]:
         for f in s.child_fields():
-            target_schema = by_stem.get(f.target)
+            target_schema = by_name.get(f.target)
             # An unresolvable target (matches no schema file at all) is
             # left to resolve_ref_targets — called right after this in
             # build_plan — to raise its own "unknown target" error; this
@@ -374,7 +381,7 @@ def _resolve_child_parents(
                     f"use type REFERENCE instead if you meant a plain link, not "
                     f"ownership."
                 )
-            links.setdefault(f.target, []).append((s.table, f.name))
+            links.setdefault(target_schema.table if target_schema else f.target, []).append((s.table, f.name))
 
     for child in schemas:
         if child.child and child.child_fields():
@@ -382,21 +389,17 @@ def _resolve_child_parents(
                 f"schema '{child.table}' is a child table but itself declares a "
                 f"TABLE field — nested child tables aren't supported yet."
             )
-    for stem, claims in links.items():
+    for child_table, claims in links.items():
         first: dict[str, str] = {}
         for table, field_name in claims:
             if table in first:
                 raise MigrationError(
                     f"table '{table}' has two Child table fields ('{first[table]}' and '{field_name}') that both "
-                    f"point at '{stem}' — a parent table can own a child table only once. Remove one of them. "
+                    f"point at '{child_table}' — a parent table can own a child table only once. Remove one of them. "
                     f"(Another table may point at it too: a child table can have several parents.)"
                 )
             first[table] = field_name
-    return {
-        stem: sorted({table for table, _ in links.get(stem, [])})
-        for stem, child in by_stem.items()
-        if child.child
-    }
+    return {child.table: sorted({table for table, _ in links.get(child.table, [])}) for child in schemas if child.child}
 
 
 def prune_unresolved_patch_children(
@@ -406,7 +409,7 @@ def prune_unresolved_patch_children(
     that schema is not loaded there is nothing to create: the field is dropped
     from the patch for this run, with a warning, and the migration goes on.
     Returns (patches, warnings)."""
-    known = {s.source_path.stem for s in schemas} | {s.table for s in schemas}
+    known = schemas_by_table(schemas)
     out: list[TableSchema] = []
     warnings: list[str] = []
     for patch in patches:
@@ -424,15 +427,6 @@ def prune_unresolved_patch_children(
     return out, warnings
 
 
-#  resolve_ref_targets's own "logged once, not every call" set for the
-# table-name-spelling fallback below — module-level and never cleared, on
-# purpose: the point is one notice per distinct `target` value for the
-# lifetime of the process, not one per resolve_ref_targets() call (which
-# may run repeatedly — plan, then migrate, then a system.reload
-# recomputing pgdb's own cached ref_targets()).
-_warned_table_name_targets: set[str] = set()
-
-
 def resolve_ref_targets(schemas: list[TableSchema]) -> dict[str, str]:
     """Maps each REFERENCE/TABLE field's raw `target` to the physical,
     slugified table it resolves to (e.g. "Employee" -> "employee"). Used
@@ -441,30 +435,13 @@ def resolve_ref_targets(schemas: list[TableSchema]) -> dict[str, str]:
     patch's own REFERENCE fields resolve against the same known-table set
     schemas do.
 
-    `target` is conventionally a schema-file STEM ("Employee") — but a
-    field naming the physical TABLE name directly ("employee") now also
-    resolves, with one logged notice per distinct target the first time
-    it's used that way, never a hard error: both spellings mean the exact
-    same table (the physical name a schema file's own stem produces), so
-    there's no real ambiguity to worry about — just a footgun the resolver
-    can remove instead of leaving it to documentation."""
-    by_stem = {s.source_path.stem: s for s in schemas}
-    by_table = {s.table: s for s in schemas}
+    `target` names a table, however it was written: see schemas_by_table."""
+    by_name = schemas_by_table(schemas)
     ref_targets: dict[str, str] = {}
     for s in schemas:
         for f in s.fields:
             if f.type in ("REFERENCE", "TABLE") and f.target:
-                target_schema = by_stem.get(f.target)
-                if target_schema is None:
-                    target_schema = by_table.get(f.target)
-                    if target_schema is not None and f.target not in _warned_table_name_targets:
-                        _warned_table_name_targets.add(f.target)
-                        _logger.info(
-                            f"schema '{s.table}', field '{f.name}': target '{f.target}' "
-                            f"is a physical table name — resolved fine, but the "
-                            f"conventional spelling is the schema file's own stem "
-                            f"('{target_schema.source_path.stem}')."
-                        )
+                target_schema = by_name.get(f.target)
                 if target_schema is None and s.is_patch and f.type == "TABLE":
                     continue  # a patch's child table whose schema is not loaded: skipped, with a warning
                 if target_schema is None:
@@ -473,7 +450,6 @@ def resolve_ref_targets(schemas: list[TableSchema]) -> dict[str, str]:
                         f"does not match any known schema file name or table name."
                     )
                 if f.type == "REFERENCE":
-                    # also by resolved table name: a target spelled as a table is caught here, not only a file stem
                     why = protected.reference_refusal(s.plugin, target_schema.table)
                     if why:
                         raise MigrationError(f"schema '{s.table}', field '{f.name}': {why}")
@@ -506,20 +482,20 @@ def resolve_ref_columns(
     Callers pass schemas + patches together, same as resolve_ref_targets —
     a patch can add a new REFERENCE field with its own target_field.
 
-    `fields_by_stem` (not `{stem: schema}`, deliberately): a schema and a
-    patch sharing the same file stem are BOTH present in `schemas` here,
-    and a plain last-one-wins dict keyed by stem would silently pick
+    `fields_by_table` (not `{table: schema}`, deliberately): a schema and a
+    patch of the same table are BOTH present in `schemas` here,
+    and a plain last-one-wins dict keyed by table would silently pick
     whichever happened to come later in the list — the patch, in
     practice, since build_plan always orders `[*schemas, *patches]`. That
     made a target_field lookup search only the PATCH's own (typically
     tiny) field list, failing to find a field the real schema declares,
     with a confusing "does not match any field declared" error — found
     exactly this way, referencing a patched table's schema-declared field.
-    Accumulating every schema/patch's fields under their shared stem finds
+    Accumulating every schema/patch's fields under their shared table finds
     a target_field regardless of which file actually declares it."""
-    fields_by_stem: dict[str, list] = {}
+    fields_by_table: dict[str, list] = {}
     for s in schemas:
-        fields_by_stem.setdefault(s.source_path.stem, []).extend(s.fields)
+        fields_by_table.setdefault(s.table, []).extend(s.fields)
     ref_columns: dict[tuple[str, str], "ddl.RefColumn"] = {}
     for s in schemas:
         for f in s.fields:
@@ -532,7 +508,7 @@ def resolve_ref_columns(
                 )
                 continue
             target_field = next(
-                (tf for tf in fields_by_stem.get(f.target, []) if tf.name == f.target_field), None
+                (tf for tf in fields_by_table.get(target_table, []) if tf.name == f.target_field), None
             )
             if target_field is None:
                 raise MigrationError(
@@ -708,11 +684,11 @@ def _order_and_link(
     itself ordered by REFERENCE dependency via order_for_create so a fresh
     CREATE TABLE never references a target that doesn't exist yet; parents_of
     map "child table" -> its parent tables, sorted: none, one or several)."""
-    by_stem = {s.source_path.stem: s for s in schemas}
+    by_name = schemas_by_table(schemas)
     parents_of: dict[str, list[str]] = {}
     for s in [*schemas, *(patches or [])]:
         for f in s.child_fields():
-            child_schema = by_stem[f.target]
+            child_schema = by_name[f.target]
             parents_of.setdefault(child_schema.table, []).append(s.table)
     parents_of = {child: sorted(set(names)) for child, names in parents_of.items()}
 

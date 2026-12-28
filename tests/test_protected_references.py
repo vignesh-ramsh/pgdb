@@ -85,7 +85,7 @@ def test_the_owning_plugin_may_reference_its_own_table(tmp_path):
 
 
 def test_an_ordinary_table_can_still_be_referenced(tmp_path):
-    assert _schema(tmp_path, [NAME, _ref("Customer")]).fields[1].target == "Customer"
+    assert _schema(tmp_path, [NAME, _ref("Customer")]).fields[1].target == "customer"
 
 
 def test_only_a_reference_is_checked(tmp_path):

@@ -40,6 +40,7 @@ from . import budget, fields, migrate, validation  # noqa: F401 - re-exported as
 from .model import (  # noqa: F401
     SchemaError,
     TableSchema,
+    UnknownTable,
     load_patch_file,
     load_patches_dir,
     load_schema_file,
@@ -623,16 +624,19 @@ class PgDbProvider:
         pgdb.migrate deliberately does NOT go through this — the
         ownership-scoped diffing in _diff_table needs schema and patches
         kept SEPARATE (self._schemas / self._patches), and works from
-        those directly."""
+        those directly.
+
+        `table` may be written another way than the table is called ("Payments", "Payment Entry" — see
+        fields.to_table_name): use the returned schema's `.table` for anything that needs the real name."""
         cached = self._schema_cache.get(table)
         if cached is not None:
             return cached
-        try:
-            base = self._by_table[table]
-        except KeyError:
-            # Only the name that was asked for, never the tables there are: this text can reach a browser.
-            hint = " Table names are lower-case." if table != table.lower() else ""
-            raise SchemaError(f"Unknown table '{table}'.{hint}") from None
+        base = self._by_table.get(table)
+        if base is None:  # written another way: "Payments", "Payment Entry"
+            name = fields.to_table_name(table)
+            if name == table or name not in self._by_table:
+                raise UnknownTable(table)
+            return self.schema(name)
         patch_fields = [f for p in self._patches if p.table == table for f in p.fields]
         if not patch_fields:
             result = base
@@ -1168,6 +1172,7 @@ class PgDbProvider:
         self, table: str, data: dict[str, Any], *, created_by: str | None = None, conn: Any = None
     ) -> dict:
         schema = self.schema(table)
+        table = schema.table
         clean = {k: v for k, v in data.items() if k not in _SYSTEM_COLUMN_NAMES}
         validation.validate_row(schema, clean)
         validation.validate_columns_known(schema, clean)
@@ -1208,6 +1213,7 @@ class PgDbProvider:
         conn: Any = None,
     ) -> dict | None:
         schema = self.schema(table)
+        table = schema.table
         clean = {k: v for k, v in data.items() if k not in _SYSTEM_COLUMN_NAMES}
         validation.validate_row(schema, clean)
         validation.validate_columns_known(schema, clean)
@@ -1255,6 +1261,7 @@ class PgDbProvider:
         `arc_audit_{plugin}` trigger (fires on DELETE too), same as any other
         audited table — only `_trash` recovery doesn't apply."""
         schema = self.schema(table)  # raises SchemaError with a clear message if unknown
+        table = schema.table
         async with self._conn_or(conn) as c:
             try:
                 if schema.system:
@@ -1314,6 +1321,7 @@ class PgDbProvider:
         if not rows:
             return []
         schema = self.schema(table)
+        table = schema.table
         cleaned = []
         for data in rows:
             clean = {k: v for k, v in data.items() if k not in _SYSTEM_COLUMN_NAMES}
@@ -1384,6 +1392,7 @@ class PgDbProvider:
         if not updates:
             return []
         schema = self.schema(table)
+        table = schema.table
         ids, cleaned = [], []
         for i, u in enumerate(updates):
             if "id" not in u or "data" not in u:
@@ -1465,6 +1474,7 @@ class PgDbProvider:
         if not ids:
             return
         schema = self.schema(table)
+        table = schema.table
         async with self._conn_or(conn) as c:
             try:
                 if schema.system:
@@ -1484,7 +1494,7 @@ class PgDbProvider:
                 raise validation.friendly_delete_fk_error(exc, table=table) from exc
 
     async def get_many(self, table: str, ids: list[UUID], *, conn: Any = None) -> list[dict]:
-        self.schema(table)
+        table = self.schema(table).table
         if not ids:
             return []
         async with self._conn_or(conn) as c:
@@ -1503,6 +1513,7 @@ class PgDbProvider:
         soft_delete's docstring) — cleared via a real DELETE instead, same
         "always hard delete" exception. Returns the number of rows cleared."""
         schema = self.schema(table)  # raises SchemaError with a clear message if unknown
+        table = schema.table
         if schema.system:
             async with self.acquire() as c:
                 result = await self._hard_delete(c, f'DELETE FROM "{table}"', by=cleared_by)
@@ -1633,7 +1644,7 @@ class PgDbProvider:
             await self.execute(f'DROP TABLE "{table}" CASCADE')
 
     async def get(self, table: str, id: UUID, *, conn: Any = None) -> dict | None:
-        self.schema(table)
+        table = self.schema(table).table
         async with self._conn_or(conn) as c:
             return _as_dict(await c.fetchrow(f'SELECT * FROM "{table}" WHERE id = $1', id))
 

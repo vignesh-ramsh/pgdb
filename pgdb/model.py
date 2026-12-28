@@ -54,6 +54,19 @@ class SchemaError(ValueError):
     """A schema file itself (not one field in it) is invalid."""
 
 
+class UnknownTable(SchemaError):
+    """No plugin declares this table. A web client gets a 400 naming the table that was asked for, and never the
+    tables there are (the gateway reads these attributes). Not a 404: the address it called does exist."""
+
+    http_status = 400
+    http_code = "schema_error"
+    http_log_level = logging.ERROR  # usually a mistake in a plugin's code
+
+    def __init__(self, table: str) -> None:
+        self.public_message = f'Unknown table "{str(table)[:64]}".'
+        super().__init__(self.public_message)
+
+
 # An index/unique_together "key" — same shape fields._NAME_RE already
 # enforces on a field name, applied here too: both end up interpolated
 # straight into a quoted SQL identifier by pgdb.ddl (CREATE INDEX

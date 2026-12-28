@@ -43,12 +43,12 @@ def _parent(tmp_path, stem, *targets):
 
 
 def test_a_child_table_may_have_no_parent_yet(tmp_path):
-    assert _resolve_child_parents([_child(tmp_path)]) == {"KidLine": []}
+    assert _resolve_child_parents([_child(tmp_path)]) == {"kidline": []}
 
 
 def test_a_child_table_may_have_several_parents(tmp_path):
     schemas = [_child(tmp_path), _parent(tmp_path, "KidOrder", "KidLine"), _parent(tmp_path, "KidQuote", "KidLine")]
-    assert _resolve_child_parents(schemas) == {"KidLine": ["kidorder", "kidquote"]}
+    assert _resolve_child_parents(schemas) == {"kidline": ["kidorder", "kidquote"]}
 
 
 def test_the_same_parent_table_may_not_point_at_a_child_twice(tmp_path):

@@ -99,6 +99,21 @@ _INT_LIMITS = {"INT": 2_147_483_647, "BIGINT": 9_223_372_036_854_775_807}
 _NOW_DEFAULTS = frozenset({"now", "now()", "current_timestamp", "today", "current_date"})
 
 
+def to_table_name(name: Any) -> str:
+    """The table a written name means: "Payments" -> "payments", "Payment Entry" -> "payment_entry", "_Users" ->
+    "_users". The rule a schema file's name goes through (pgdb.model.slugify_table_name), for a name written in code,
+    in a field's `target` or on the command line. A leading "_" is kept and never added, so "users" cannot mean
+    "_users". Whether the table exists is not checked; a name that cannot be one comes back as it was."""
+    text = str(name)
+    bare = text.strip()
+    if not bare.isascii():
+        return text
+    core = re.sub(r"[^a-z0-9_]+", "_", bare.lower()).strip("_")
+    if not core or not core[0].isalpha():
+        return text
+    return f"_{core}" if bare.startswith("_") else core
+
+
 class FieldError(ValueError):
     """A field declaration in a schema file is invalid — always a hard
     `arc pgdb plan`/`migrate` failure, never silently coerced."""
@@ -320,6 +335,8 @@ def parse_field(raw: dict, *, table: str, index: int) -> Field:
         raise FieldError(
             f"{where}: type {ftype} requires 'target' (the table/child-schema it points to)."
         )
+    if target:
+        target = to_table_name(target)
     if target_field is not None:
         if ftype != "REFERENCE":
             raise FieldError(

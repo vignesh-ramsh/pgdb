@@ -10,7 +10,8 @@ from types import SimpleNamespace
 import pytest
 
 import pgdb
-from pgdb.model import SchemaError
+from pgdb import fields, migrate
+from pgdb.model import SchemaError, load_schemas_dir
 
 NAME = {"id": "AA01", "name": "name", "type": "STRING", "length": 40, "required": True, "unique": True}
 
@@ -36,11 +37,55 @@ def test_a_forgotten_schema_file_stops_resolving_here_at_once(tmp_path):
         provider.schema("alpha")  # what the Data Browser's reads and writes ask first
 
 
-@pytest.mark.parametrize(("name", "message"), [("gamma", "Unknown table 'gamma'."), ("Alpha", "Unknown table 'Alpha'. Table names are lower-case.")])
-def test_an_unknown_table_is_refused_without_naming_the_others(tmp_path, name, message):
+@pytest.mark.parametrize("name", ["gamma", "Gamma", "_alpha", "Älpha", "alpha;drop", "", None])
+def test_an_unknown_table_is_refused_without_naming_the_others(tmp_path, name):
     with pytest.raises(SchemaError) as exc:
         _provider(tmp_path).schema(name)
-    assert str(exc.value) == message
+    told = f'Unknown table "{name}".'
+    assert str(exc.value) == told  # the log
+    # what every web client is told, whoever they are
+    assert (exc.value.http_status, exc.value.http_code, exc.value.public_message) == (400, "schema_error", told)
+
+
+@pytest.mark.parametrize("name", ["alpha", "Alpha", "ALPHA", " Alpha ", "Alpha!"])
+def test_a_table_is_found_however_its_name_is_written(tmp_path, name):
+    provider = _provider(tmp_path)
+    schema = provider.schema(name)
+    assert schema.table == "alpha" and "extra" in schema.columns_by_name  # the patch's column too
+    assert set(provider._schema_cache) == {"alpha"}  # remembered by its real name only
+
+
+@pytest.mark.parametrize(
+    ("written", "table"),
+    [
+        ("payments", "payments"), ("Payments", "payments"), ("PaymentEntry", "paymententry"), ("Payment Entry", "payment_entry"),
+        ("payment-entry", "payment_entry"), ("a__b", "a__b"), ("_Users", "_users"), (" _users ", "_users"),
+        # "_" is only ever kept, never added or dropped: these are not `_users`
+        ("users", "users"), ("-users", "users"), ("!_users", "users"),
+        # no table can be called this: left as it is, so it is refused by the name that was given
+        ("2024 sales", "2024 sales"), ("Übersicht", "Übersicht"), ("", ""), ("___", "___"),
+    ],
+)  # fmt: skip
+def test_the_rule_for_a_written_table_name(written, table):
+    assert fields.to_table_name(written) == table
+    assert fields.to_table_name(table) == table
+
+
+def test_a_target_may_be_written_as_the_table_or_the_old_file_name(tmp_path):
+    folder = tmp_path / "s"
+    folder.mkdir()
+    (folder / "pay_line.json").write_text(json.dumps({"child": True, "fields": [NAME]}))
+    for stem, target in (("one", "pay_line"), ("two", "Pay Line")):
+        link = {"id": "AA02", "name": "lines", "type": "TABLE", "target": target}
+        ref = {"id": "AA03", "name": "other", "type": "REFERENCE", "target": "One", "target_field": "name"}
+        (folder / f"{stem}.json").write_text(json.dumps({"fields": [NAME, link, ref]}))
+    schemas = load_schemas_dir(folder, plugin="demo")
+    assert migrate._resolve_child_parents(schemas) == {"pay_line": ["one", "two"]}
+    targets = migrate.resolve_ref_targets(schemas)
+    assert targets == {"pay_line": "pay_line", "one": "one"}
+    assert {(k, v.table, v.column) for k, v in migrate.resolve_ref_columns(schemas, targets).items()} == {
+        (("one", "other"), "one", "name"), (("two", "other"), "one", "name"),
+    }
 
 
 def test_a_forgotten_patch_file_stops_adding_its_columns(tmp_path):

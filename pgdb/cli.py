@@ -36,12 +36,18 @@ from arc.settings import SettingsManager, cli_actor
 
 from . import DSN_KEY, migrate, routines
 from . import dump as pgdump
+from .fields import to_table_name
 
 app = typer.Typer(help="Commands for the pgdb provider.")
 trash_app = typer.Typer(help="Recover documents from _trash.")
 app.add_typer(trash_app, name="trash")
 console = Console()
 err_console = Console(stderr=True, style="bold red")
+
+
+def _table_name(value: str | None) -> str | None:
+    """`-t Payments` means the table `payments`."""
+    return to_table_name(value) if value else value
 
 
 def _dsn() -> str:
@@ -561,7 +567,7 @@ def plan(
     plugin: str = typer.Option(
         None, "-p", "--plugin", help="Only show changes for this plugin's schemas/patches."
     ),
-    table: str = typer.Option(None, "-t", "--table", help="Only show changes for this table."),
+    table: str = typer.Option(None, "-t", "--table", help="Only show changes for this table.", callback=_table_name),
     allow_drops: bool = typer.Option(False, "--allow-drops", help=ALLOW_DROPS_HELP),
 ) -> None:
     """Preview what `arc pgdb migrate` would do — never touches the database."""
@@ -576,7 +582,7 @@ def migrate_(
     plugin: str = typer.Option(
         None, "-p", "--plugin", help="Only migrate this plugin's schemas/patches."
     ),
-    table: str = typer.Option(None, "-t", "--table", help="Only migrate this table."),
+    table: str = typer.Option(None, "-t", "--table", help="Only migrate this table.", callback=_table_name),
     yes: bool = typer.Option(
         False, "--yes", "-y", help="Skip the confirmation prompt (for CI/non-interactive use)."
     ),
@@ -813,7 +819,7 @@ async def _mark_routine_applied(
 @app.command()
 def history(
     plugin: str = typer.Option(None, "-p", "--plugin", help="Only show this plugin's history."),
-    table: str = typer.Option(None, "-t", "--table", help="Only show this table's history."),
+    table: str = typer.Option(None, "-t", "--table", help="Only show this table's history.", callback=_table_name),
 ) -> None:
     """Show what's recorded in _patch_history — every applied schema change
     (from a schema OR a patch), per table, with when and via which
@@ -851,7 +857,7 @@ def history(
 
 @app.command()
 def clear(
-    table: str = typer.Option(None, "-t", "--table", help="Clear this one table."),
+    table: str = typer.Option(None, "-t", "--table", help="Clear this one table.", callback=_table_name),
     plugin: str = typer.Option(None, "-p", "--plugin", help="Clear every table this plugin owns."),
     yes: bool = typer.Option(False, "--yes", "-y", help="Skip the confirmation prompt."),
 ) -> None:
@@ -903,7 +909,7 @@ def clear(
 @app.command()
 def backup(
     plugin: str = typer.Option(None, "-p", "--plugin", help="Only back up this plugin's tables."),
-    table: str = typer.Option(None, "-t", "--table", help="Only back up this one table."),
+    table: str = typer.Option(None, "-t", "--table", help="Only back up this one table.", callback=_table_name),
     out: Path = typer.Option(
         None, "--out", help="Output file. Defaults to backups/pgdb-<timestamp>.dump."
     ),
@@ -928,7 +934,7 @@ def backup(
 def restore(
     dump_file: Path = typer.Argument(..., help="A file produced by `arc pgdb backup`."),
     plugin: str = typer.Option(None, "-p", "--plugin", help="Only restore this plugin's tables."),
-    table: str = typer.Option(None, "-t", "--table", help="Only restore this one table."),
+    table: str = typer.Option(None, "-t", "--table", help="Only restore this one table.", callback=_table_name),
 ) -> None:
     """pg_restore a dump produced by `arc pgdb backup`: whole, or not at all when something is in the way. With
     -t / -p only those tables, each with its keys, indexes and triggers."""
@@ -970,7 +976,7 @@ def _tables_for_scope(root: Path, plugin: str | None, table: str | None) -> list
 # trash — recover a document (or a dropped column's values) from _trash.
 # ------------------------------------------------------------------------ #
 @trash_app.command(name="list")
-def trash_list(table: str = typer.Option(None, "-t", "--table")) -> None:
+def trash_list(table: str = typer.Option(None, "-t", "--table", callback=_table_name)) -> None:
     """List un-recovered _trash entries, optionally scoped to one table."""
     dsn = _dsn()
 
