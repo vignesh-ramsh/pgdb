@@ -1023,7 +1023,7 @@ def trash_recover(
         raise typer.Exit(code=1) from None
     dsn = _dsn()
 
-    async def _run() -> str:
+    async def _run() -> tuple[str, str, list[UUID]]:
         conn = await asyncpg.connect(dsn)
         try:
             async with conn.transaction():
@@ -1032,19 +1032,33 @@ def trash_recover(
             await conn.close()
 
     try:
-        message = asyncio.run(_run())
+        message, table, row_ids = asyncio.run(_run())
     except _CannotRecover as exc:
         err_console.print(escape(f"Nothing was recovered: {exc}"))
         raise typer.Exit(code=1) from None
     console.print(f"[bold green]Recovered _trash entry {entry_id}[/bold green]{escape(message)}")
+
+    async def _tell() -> None:
+        provider = _boot()
+        await provider.open()
+        try:
+            await provider.restored(table, row_ids)
+        finally:
+            await provider.close()
+
+    try:
+        asyncio.run(_tell())
+    except Exception as exc:  # noqa: BLE001 - it is recovered; only what goes with it is missing
+        err_console.print(escape(f"The plugins could not be told about it ({exc}): files that went with it are not back."))
 
 
 class _CannotRecover(Exception):
     """Why a _trash entry cannot be put back. Ends the transaction, so the entry can be recovered later."""
 
 
-async def _recover(conn: asyncpg.Connection, entry_id: UUID) -> str:
-    """Put the entry back and mark it, in the caller's transaction. Returns what to add to the success message."""
+async def _recover(conn: asyncpg.Connection, entry_id: UUID) -> tuple[str, str, list[UUID]]:
+    """Put the entry back and mark it, in the caller's transaction. Returns what to add to the success message, the
+    table, and the ids of the rows it put back or changed."""
     # locked: of two people recovering the same entry, the second finds it restored
     row = await conn.fetchrow("SELECT * FROM _trash WHERE id = $1 FOR UPDATE", entry_id)
     if row is None:
@@ -1068,9 +1082,11 @@ async def _recover(conn: asyncpg.Connection, entry_id: UUID) -> str:
             )
             if put_back is None:
                 raise _CannotRecover(f"'{table}' already has a row with this id. Delete that row first.")
+            row_ids = [put_back]
         else:  # Column: an array of {"_row_id": ..., "<column>": ...}
             values = json.loads(snapshot)
             column = next(key for key in values[0] if key != "_row_id")
+            row_ids = [UUID(str(value["_row_id"])) for value in values]
             done = await conn.execute(
                 f'UPDATE "{table}" t SET "{column}" = (jsonb_populate_record(null::"{table}", elem))."{column}" '
                 f"FROM jsonb_array_elements($1::jsonb) AS elem WHERE t.id = (elem->>'_row_id')::uuid",
@@ -1098,4 +1114,4 @@ async def _recover(conn: asyncpg.Connection, entry_id: UUID) -> str:
     except (asyncpg.IntegrityConstraintViolationError, asyncpg.DataError) as exc:
         raise _CannotRecover(f"'{table}' no longer accepts it as it was: {exc}") from None
     await conn.execute("UPDATE _trash SET restored_at = now() WHERE id = $1", entry_id)
-    return message
+    return message, table, row_ids

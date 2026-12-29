@@ -28,6 +28,7 @@ import sys
 import time
 import urllib.parse
 from pathlib import Path
+from collections.abc import Awaitable
 from typing import Any, Callable
 from uuid import UUID
 
@@ -404,6 +405,7 @@ class PgDbProvider:
         # -proposal.md §4 for the motivating case (filer discovering every
         # FILE/MULTIFILE field regardless of load order).
         self._on_schema_registered: list[Callable[[str], None]] = []
+        self._on_restored: list[Callable[[str, list[Any]], Awaitable[None]]] = []
 
     # ------------------------------------------------------------------ #
     # Schema registration — called from a business plugin's own
@@ -449,6 +451,20 @@ class PgDbProvider:
         merged, patches-included view) sees the correct current shape
         regardless of which registration call actually triggered it."""
         self._on_schema_registered.append(callback)
+
+    def on_restored(self, callback: Callable[[str, list[Any]], Awaitable[None]]) -> None:
+        """Subscribe to be called with a table and the ids of the rows of it that came back from the Trash (or got the
+        values of a dropped column back). No hook of the table runs for a restore: the rows are put back as they were."""
+        self._on_restored.append(callback)
+
+    async def restored(self, table: str, row_ids: list[Any]) -> None:
+        """Tells every on_restored() subscriber. For whoever restores rows, once they are saved. What a subscriber
+        fails at is logged: the rows are back either way."""
+        for callback in self._on_restored:
+            try:
+                await callback(table, row_ids)
+            except Exception:  # noqa: BLE001
+                logging.getLogger("arc.pgdb").exception(f"after a restore of {len(row_ids)} row(s) of '{table}'")
 
     # ------------------------------------------------------------------ #
     # Patch registration — `arc.pgdb.register_patches(Path(__file__).parent / "patches")`.
@@ -1176,6 +1192,15 @@ class PgDbProvider:
         for row in rows:
             given = {k: v for k, v in row.items() if not (k in generated and _blank(v))}
             validation.validate_storage(schema.table, types, given)
+
+    def check_values(self, table: str, data: dict[str, Any]) -> None:
+        """Raises the ValidationError that writing `data` to `table` would raise before it reaches the database: a value
+        that is no email address, not one of the options, too long, out of range. Writes nothing and asks the database
+        nothing, so what only the database knows (a value that must be unique, a missing link) is not found here."""
+        schema = self.schema(table)
+        validation.validate_row(schema, data)
+        validation.validate_columns_known(schema, data)
+        self._check_values(schema, [data])
 
     async def insert(
         self, table: str, data: dict[str, Any], *, created_by: str | None = None, conn: Any = None
