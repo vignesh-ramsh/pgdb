@@ -15,6 +15,7 @@ from __future__ import annotations
 import datetime as dt
 import re
 from decimal import ROUND_HALF_UP, Context, Decimal, InvalidOperation
+from numbers import Real
 from typing import Any
 from uuid import UUID
 
@@ -220,6 +221,28 @@ def _storage_problem(value: Any, sql_type: str) -> _Problem | None:
     if sql_type == "UUID":
         return None if _is_uuid(value) else _wrong("ID")
     return None
+
+
+def comparison_problem(value: Any, sql_type: str) -> str | None:
+    """Why `value` can't be compared with a column of `sql_type`, or None. Not the same as what the column can hold:
+    a text longer than any that is stored is a fair question (nothing matches it), and so is a number that is too
+    large for a DECIMAL column. Half a whole number is not: the driver would cut it to a whole one, and find other
+    rows than the ones asked for."""
+    if sql_type.startswith("VARCHAR"):
+        problem = _text_problem(value, None)
+    elif sql_type.startswith("NUMERIC"):
+        try:
+            Decimal(str(value) if isinstance(value, float) else value)
+            problem = _wrong("number") if isinstance(value, (bool, tuple, list)) else None
+        except (TypeError, ValueError, InvalidOperation):
+            problem = _wrong("number")
+    elif sql_type in _INT_RANGES and (
+        isinstance(value, bool) or not isinstance(value, (Real, Decimal)) or value != value // 1
+    ):
+        problem = _wrong("whole number")
+    else:
+        problem = _storage_problem(value, sql_type)
+    return problem[1] if problem else None
 
 
 def validate_storage(table: str, column_types: dict[str, str], data: dict[str, Any]) -> None:

@@ -23,7 +23,7 @@ import time
 import warnings
 from collections.abc import Iterator
 from pathlib import Path
-from urllib.parse import quote_plus, unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 from uuid import UUID
 
 import asyncpg
@@ -61,6 +61,7 @@ def _dsn() -> str:
         raise typer.Exit(code=1)
 
     mgr = SettingsManager(root / ".arc")
+    mgr.declare(DSN_KEY, secret=True, type=str)  # a project that takes its secrets from the environment has no row for it
     dsn = mgr.get(DSN_KEY, reveal=True)
     if dsn is None:
         err_console.print(
@@ -86,6 +87,7 @@ def setup() -> None:
         raise typer.Exit(code=1)
 
     mgr = SettingsManager(root / ".arc")
+    mgr.declare(DSN_KEY, secret=True, type=str)
     existing = mgr.get(DSN_KEY, reveal=True)
     if existing is not None:
         parsed_existing = urlparse(existing)
@@ -110,11 +112,12 @@ def setup() -> None:
         "Password (blank for none)", default="", show_default=False, hide_input=True
     )
 
-    # quote_plus so a special character in user/password (@, :, /, ...)
+    # Quoted (quote, not quote_plus: a "+" is never read back as a space)
+    # so a special character in user/password (@, :, /, ...)
     # can't be misparsed as DSN structure by urlparse/asyncpg.
-    auth = quote_plus(user)
+    auth = quote(user, safe="")
     if password:
-        auth += f":{quote_plus(password)}"
+        auth += f":{quote(password, safe='')}"
     dsn = f"postgresql://{auth}@{host}:{port}/{database}"
 
     async def _check() -> str:
@@ -338,6 +341,8 @@ def _print_plan(plan: migrate.MigrationPlan) -> None:
                     f"  [{style}]{escape(f'[{tag}]')}[/{style}] "
                     f"({escape(op.source)}) {escape(op.description)}"
                 )
+    for why in plan.needs_rename:
+        console.print(f"[bold red]needs a rename:[/bold red] {escape(why)}")
     for warning in plan.warnings:
         console.print(f"[yellow]warning:[/yellow] {escape(warning)}")
 
@@ -380,6 +385,7 @@ def check(
     total = 0
     problems: list[tuple[str, str]] = []
     for m in manifests:
+        found: dict[str, list] = {"schemas": [], "patches": []}
         for loader, subdir in ((load_schemas_dir, "schemas"), (load_patches_dir, "patches")):
             d = m.source_dir / subdir
             if not d.exists() or not any(d.glob("*.json")):
@@ -390,6 +396,12 @@ def check(
                 problems.append((m.name, str(exc)))
             else:
                 total += len(items)
+                found[subdir] = items
+        for patch in found["patches"]:
+            try:
+                migrate.refuse_patches_on_own_tables(found["schemas"], [patch])
+            except migrate.MigrationError as exc:
+                problems.append((m.name, str(exc)))
 
     if write_schema:
         _write_local_schemas(root)
@@ -579,7 +591,7 @@ def plan(
         _print_plan(the_plan)
 
 
-@app.command()
+@app.command(name="migrate")
 def migrate_(
     plugin: str = typer.Option(
         None, "-p", "--plugin", help="Only migrate this plugin's schemas/patches."
@@ -647,6 +659,8 @@ def migrate_(
                 if plugin:
                     _scope_plan(the_plan, plugin)  # ops AND schemas — see _scope_plan
                 _print_plan(the_plan)
+                if the_plan.needs_rename:
+                    raise migrate.MigrationError(the_plan.needs_rename[0])  # before the question: "y" could not help
                 # -t is a table scope; a routine belongs to a plugin, not a
                 # table, so a table-scoped migrate never runs routines.
                 to_run = [] if table else await _pending_routines(conn, plugin)
@@ -712,7 +726,6 @@ def migrate_(
         console.print("[bold green]Migration complete.[/bold green]")
 
 
-app.command(name="migrate")(migrate_)
 
 
 @app.command(name="routines")
@@ -937,6 +950,7 @@ def restore(
     dump_file: Path = typer.Argument(..., help="A file produced by `arc pgdb backup`."),
     plugin: str = typer.Option(None, "-p", "--plugin", help="Only restore this plugin's tables."),
     table: str = typer.Option(None, "-t", "--table", help="Only restore this one table.", callback=_table_name),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip the confirmation prompt (for scripts)."),
 ) -> None:
     """pg_restore a dump produced by `arc pgdb backup`: whole, or not at all when something is in the way. With
     -t / -p only those tables, each with its keys, indexes and triggers."""
@@ -945,8 +959,16 @@ def restore(
         err_console.print(f"{dump_file} does not exist.")
         raise typer.Exit(code=1)
 
+    tables = _tables_for_scope(root, plugin, table)
+    console.print(
+        f"This replaces {escape(', '.join(tables)) if tables else 'EVERY table in the dump'} with what is in "
+        f"{escape(str(dump_file))}. Rows added or changed since that dump are lost."
+    )
+    if not yes and not typer.confirm("Proceed?", default=False):
+        console.print("[dim]Aborted — nothing restored.[/dim]")
+        raise typer.Exit(code=1)
     with _dump_errors():
-        left_alone = pgdump.restore(_dsn(), dump_file, tables=_tables_for_scope(root, plugin, table))
+        left_alone = pgdump.restore(_dsn(), dump_file, tables=tables)
     if left_alone:
         console.print(f"[yellow]Not in this dump, so left as they are: {escape(', '.join(left_alone))}[/yellow]")
     console.print("[bold green]Restore complete.[/bold green]")

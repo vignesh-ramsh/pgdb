@@ -38,7 +38,7 @@ def connection_args(dsn: str) -> tuple[list[str], str, dict[str, str]]:
     password included, out of /proc/<pid>/cmdline or `ps aux` - but a process's own environment is
     not. host/port/user/dbname aren't secret, so only the password moves to PGPASSWORD (the standard
     env var every libpq client tool already reads for exactly this). `unquote()` undoes this
-    project's own DSN construction, which quote_plus's user/password so `@`/`:`/`/` in either can't
+    project's own DSN construction, which quotes user/password so `@`/`:`/`/` in either can't
     be misparsed as DSN structure - urlparse's .username/.password hand back the still-encoded form."""
     parsed = urlparse(dsn)
     args: list[str] = []

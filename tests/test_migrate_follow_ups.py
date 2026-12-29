@@ -381,3 +381,72 @@ async def test_trash_and_history_keep_up_with_a_rename(db):
     await db.migrate({"Thing": {"fields": [text("name")], "audit": True}}, renames={"item": "thing"}, allow_drops=True)
     assert await db.value('SELECT string_agg(DISTINCT "table", \',\') FROM _trash') == "thing"
     assert await db.value('SELECT string_agg(DISTINCT "table", \',\') FROM _audit_shop') == "thing"
+
+
+# ---- a change the rows are not ready for -------------------------------------------------------------------------
+
+
+@with_database
+async def test_a_renamed_table_that_others_refer_to(db):
+    before = {"Client": [text("code", unique=True)], "Bill": [ref("client", "Client", "code")], "Note": [ref("client", "Client")]}
+    await db.migrate(before)
+    client = await db.add("client", code="a")
+    await db.add("bill", client="a")
+    await db.add("note", client=client)
+    after = {"Customer": [text("code", unique=True)], "Bill": [ref("client", "Customer", "code")], "Note": [ref("client", "Customer")]}
+    plan = await db.plan(after)
+    assert plan.rename_candidates == [("client", "customer")] and len(plan.needs_rename) == 2
+    with pytest.raises(MigrationError, match="looks like the renamed table 'client'.*accept the rename"):
+        await pm.apply_plan(db.conn, plan, reference=pm.migration_reference())
+    assert await introspect.table_exists(db.conn, "client") and not await introspect.table_exists(db.conn, "customer")
+    await db.migrate(after, renames={"client": "customer"})
+    assert await db.value("SELECT c.code FROM bill b JOIN customer c ON c.code = b.client") == "a"
+    assert await db.value("SELECT c.code FROM note n JOIN customer c ON c.id = n.client") == "a"
+
+
+@with_database
+async def test_a_renamed_table_that_empty_rows_refer_to_needs_no_answer(db):
+    await db.migrate({"Client": [text("code", unique=True)], "Bill": [ref("client", "Client", "code")]})
+    await db.add("bill")
+    plan = await db.plan({"Customer": [text("code", unique=True)], "Bill": [ref("client", "Customer", "code")]})
+    assert plan.rename_candidates == [("client", "customer")] and plan.needs_rename == []
+
+
+@with_database
+async def test_a_reference_to_another_table_is_still_refused(db):
+    await db.migrate({"Client": [text("code", unique=True)], "Other": [text("code", unique=True), text("more")], "Bill": [ref("client", "Client", "code")]})
+    await db.add("client", code="a")
+    await db.add("bill", client="a")
+    with pytest.raises(MigrationError, match="match no row"):
+        await db.plan({"Client": [text("code", unique=True)], "Other": [text("code", unique=True), text("more")], "Bill": [ref("client", "Other", "code")]})
+
+
+@with_database
+async def test_a_field_becomes_required(db):
+    await db.migrate({"Bill": [text("code"), text("name")]})
+    await db.add("bill", code="a")
+    await db.add("bill", code="b", name="ann")
+    after = {"Bill": [text("code"), text("name", required=True)]}
+    with pytest.raises(MigrationError, match="'name' on 'bill' cannot become required.*1 row.*UPDATE"):
+        await db.plan(after)
+    await db.sql("UPDATE bill SET name = 'bob' WHERE name IS NULL")
+    await db.migrate(after)
+
+
+@with_database
+async def test_a_field_becomes_required_under_a_new_name(db):
+    await db.migrate({"Bill": [text("code"), text("name")]})
+    await db.add("bill", code="a")
+    with pytest.raises(MigrationError, match='SET "name"'):
+        await db.plan({"Bill": [text("code"), text("title", required=True)]})
+
+
+@with_database
+async def test_a_field_becomes_unique_while_two_rows_share_a_value(db):
+    await db.migrate({"Bill": [text("code")]})
+    await db.add("bill", code="a")
+    await db.add("bill", code="a")
+    after = {"Bill": [text("code", unique=True), text("more")]}
+    with pytest.raises(MigrationError, match="failed.*duplicated.*Nothing was changed"):
+        await pm.apply_plan(db.conn, await db.plan(after), reference=pm.migration_reference())
+    assert "more" not in await introspect.live_columns(db.conn, "bill")

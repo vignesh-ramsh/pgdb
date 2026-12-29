@@ -159,6 +159,9 @@ class MigrationPlan:
     # (old table, new table): an undeclared table whose fields and data types are exactly those
     # of a table about to be created — probably a renamed schema file. The CLI asks; see build_plan.
     rename_candidates: list[tuple[str, str]] = dc_field(default_factory=list)
+    # Why this plan can't be applied as it is, only once a rename above is accepted: a REFERENCE follows the renamed
+    # table, and its values are in the old one. The new one, created empty, would have none of them.
+    needs_rename: list[str] = dc_field(default_factory=list)
 
     def destructive_ops(self) -> list[Op]:
         return [op for op in self.ops if op.destructive]
@@ -969,12 +972,40 @@ async def _refuse_truncation(
         )
 
 
+async def _refuse_empty(conn: Any, schema: TableSchema, f: Field, column: str, live: dict[str, dict]) -> None:
+    """A field that becomes required, while some rows have no value for it."""
+    if column not in live:
+        return
+    empty = await conn.fetchval(f'SELECT count(*) FROM "{schema.table}" WHERE "{column}" IS NULL')
+    if empty:
+        raise MigrationError(
+            f"{'patch' if schema.is_patch else 'schema'} '{schema.source_path.name}' "
+            f"(plugin '{schema.plugin}'): field '{f.name}' on '{schema.table}' cannot become required — "
+            f"{empty} row(s) have no value for it. Give them one first, for example: "
+            f'UPDATE "{schema.table}" SET "{column}" = ... WHERE "{column}" IS NULL'
+        )
+
+
 async def _refuse_orphans(
-    conn: Any, schema: TableSchema, f: Field, column: str, ref: "ddl.RefColumn"
-) -> None:
+    conn: Any, schema: TableSchema, f: Field, column: str, ref: "ddl.RefColumn", renamed_from: dict[str, str]
+) -> str | None:
     """Making an existing column a REFERENCE adds a foreign key: every value must
     match a row of the target. Checked at plan time when the target already
-    exists; a target created in this same plan can't have rows to miss."""
+    exists; a target created in this same plan can't have rows to miss - unless it is
+    a renamed table (`renamed_from`: new name -> old name). When every value is in the
+    old one, what is given is the reason why the rename has to be accepted."""
+    old = renamed_from.get(ref.table)
+    if old is not None:
+        if await conn.fetchval(f'SELECT NOT EXISTS (SELECT 1 FROM "{schema.table}" WHERE "{column}" IS NOT NULL)'):
+            return None
+        if ref.column in await introspect.live_columns(conn, old) and not await _count_orphans(
+            conn, schema, column, ddl.RefColumn(old, ref.column, ref.sql_type)
+        ):
+            return (
+                f"field '{f.name}' on '{schema.table}' refers to '{ref.table}', which looks like the renamed table "
+                f"'{old}': its values are there. Run `arc pgdb migrate` without --yes and accept the rename. "
+                f"Nothing was changed."
+            )
     if not await introspect.table_exists(conn, ref.table):
         # Created empty in this same plan: any stored value is an orphan.
         orphans = await conn.fetchval(
@@ -1397,6 +1428,8 @@ async def _diff_table(
     deferred_refs: frozenset[str] = frozenset(),
     shared_declarers: dict[tuple[str, str], list[str]] | None = None,
     shared_skip: set[tuple[str, str, str]] | None = None,
+    renamed_from: dict[str, str] | None = None,
+    needs_rename: list[str] | None = None,
 ) -> tuple[list[Op], list[str], bool]:
     """Returns (ops, warnings, skipped). `skipped=True` means this schema/
     patch was NOT compared against anything — its target table doesn't
@@ -1702,7 +1735,8 @@ async def _diff_table(
 
         if f.type == "REFERENCE" and (not was_reference or retarget is not None):
             ref = ref_columns[(schema.table, f.name)]
-            await _refuse_orphans(conn, schema, f, prev["name"], ref)
+            if (why := await _refuse_orphans(conn, schema, f, prev["name"], ref, renamed_from or {})) is not None:
+                needs_rename.append(why)
             ops.append(
                 Op(
                     kind="add_foreign_key",
@@ -1720,6 +1754,7 @@ async def _diff_table(
 
         if bool(prev["reqd"]) != f.required:
             if f.required:
+                await _refuse_empty(conn, schema, f, prev["name"], live)
                 ops.append(
                     Op(
                         kind="set_not_null",
@@ -2220,6 +2255,9 @@ async def _build_plan(
         if not targets:
             raise MigrationError(f"no declared schema or patch produces table '{only_table}'.")
 
+    # one table is planned on its own by the Schema Builder, which has nobody to ask about a rename
+    renamed_from = {} if only_table or not bootstrapped else {new: old for old, new in await _find_renames(conn, ordered)}
+
     applied: list[
         TableSchema
     ] = []  # schemas/patches actually diffed — NOT skipped ones (see _diff_table)
@@ -2277,6 +2315,8 @@ async def _build_plan(
             ref_columns=ref_columns,
             parent_tables=linked,
             deferred_refs=frozenset(f for (t, f) in deferred_edges if t == schema.table),
+            renamed_from=renamed_from,
+            needs_rename=plan.needs_rename,
         )
         plan.ops.extend(table_ops)
         plan.warnings.extend(warns)
@@ -2411,6 +2451,8 @@ async def _build_plan(
             will_exist=frozenset(will_exist),
             shared_declarers=shared_declarers,
             shared_skip=plan.shared_skip,
+            renamed_from=renamed_from,
+            needs_rename=plan.needs_rename,
         )
         plan.ops.extend(patch_ops)
         plan.warnings.extend(warns)
@@ -2480,6 +2522,8 @@ async def apply_plan(
     it builds (it cannot run inside a transaction). Meant for very large tables.
     If such a build fails Postgres leaves an invalid index behind; the next
     migrate sees it is invalid and builds it again."""
+    if plan.needs_rename:
+        raise MigrationError(plan.needs_rename[0])
     deferred = [op for op in plan.ops if concurrent_indexes and op.kind == "create_index"]
     deferred_ids = {id(op) for op in deferred}
     async with conn.transaction():
@@ -2499,7 +2543,13 @@ async def apply_plan(
             if id(op) in deferred_ids:
                 continue
             for stmt in op.sql:
-                await conn.execute(stmt, timeout=long)
+                try:
+                    await conn.execute(stmt, timeout=long)
+                except asyncpg.IntegrityConstraintViolationError as exc:
+                    # the rows that are there break the new rule: something to put right, not a fault
+                    what = op.description.partition(" — REVIEW")[0]
+                    why = getattr(exc, "detail", None) or f"{exc}."
+                    raise MigrationError(f"{what} failed, because of rows that are there: {why} Nothing was changed.") from exc
         for stmt in registry_upsert_sql(plan.schemas, plan.ref_targets, skip=plan.shared_skip):
             await conn.execute(stmt, timeout=long)
         for stmt in unique_together_upsert_sql(plan.schemas):
@@ -2627,6 +2677,24 @@ async def _orphaned_patch_ops(
     return ops, warnings
 
 
+async def _find_renames(conn: Any, declared: list[TableSchema]) -> list[tuple[str, str]]:
+    """[(old, new)]: tables no loaded schema declares, whose fields (id, name, type) are exactly those of a table that
+    is declared and new. That is what a renamed schema file looks like."""
+    fields_of: dict[str, set[tuple[str, str, str]]] = {}
+    for row in await conn.fetch('select "table", id, name, type from _field_registry'):
+        fields_of.setdefault(row["table"], set()).add((row["id"], row["name"], row["type"]))
+    names = {s.table for s in declared}
+    new = {
+        s.table: {(f.id, f.name, f.type) for f in s.fields} for s in declared if s.table not in fields_of and not s.is_patch
+    }
+    found: list[tuple[str, str]] = []
+    for old in sorted(set(fields_of) - names):
+        match = next((table for table, fields in new.items() if fields == fields_of[old]), None)
+        if match is not None:
+            found.append((old, match))
+    return found
+
+
 async def _dropped_table_ops(
     conn: Any, declared: list[TableSchema], *, allow_drops: bool = False
 ) -> tuple[list[Op], list[str], list[tuple[str, str]]]:
@@ -2638,22 +2706,15 @@ async def _dropped_table_ops(
     declared_names = {s.table for s in declared}
     if not await introspect.bootstrap_applied(conn):
         return [], [], []
-    registry = await conn.fetch('select "table", id, name, type, plugin from _field_registry')
-    ids_by_table: dict[str, set[tuple[str, str, str]]] = {}
     owners_by_table: dict[str, set[str]] = {}
-    for row in registry:
-        ids_by_table.setdefault(row["table"], set()).add((row["id"], row["name"], row["type"]))
+    for row in await conn.fetch('select distinct "table", plugin from _field_registry'):
         owners_by_table.setdefault(row["table"], set()).add(row["plugin"])
-    new_tables = {
-        s.table: {(f.id, f.name, f.type) for f in s.fields}
-        for s in declared
-        if s.table not in ids_by_table and not s.is_patch
-    }
+    rename_candidates = await _find_renames(conn, declared)
+    renamed = dict(rename_candidates)
     ops: list[Op] = []
     warnings: list[str] = []
-    rename_candidates: list[tuple[str, str]] = []
-    undeclared = {t for t in ids_by_table if t not in declared_names}
-    for table in sorted(ids_by_table):
+    undeclared = {t for t in owners_by_table if t not in declared_names}
+    for table in sorted(owners_by_table):
         if table in declared_names:
             continue
         referrers = sorted(await introspect.tables_pointing_at(conn, table) - {table})
@@ -2671,9 +2732,7 @@ async def _dropped_table_ops(
         # mentions it, not which plugin's data gets dropped (all of it does,
         # snapshotted to _trash first, regardless of owner).
         plugin = sorted(owners_by_table[table])[0]
-        renamed_to = next((n for n, ids in new_tables.items() if ids == ids_by_table[table]), None)
-        if renamed_to:
-            rename_candidates.append((table, renamed_to))
+        renamed_to = renamed.get(table)
         hint = (
             f" It has exactly the fields and data types of the new table '{renamed_to}': this "
             f"looks like a RENAMED schema file. `arc pgdb migrate` asks whether to rename it; "
