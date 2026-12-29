@@ -190,6 +190,14 @@ def create_table_sql(
     return stmts
 
 
+def foreign_key_sql(table: str, column: str, ref: RefColumn) -> str:
+    """The foreign key of a REFERENCE column that exists already."""
+    return (
+        f'ALTER TABLE "{table}" ADD CONSTRAINT "{table}_{column}_fkey" FOREIGN KEY ("{column}") '
+        f'REFERENCES "{ref.table}"("{ref.column}") ON DELETE RESTRICT'
+    )
+
+
 def deferred_foreign_key_sql(table: str, column: str, ref: RefColumn) -> str:
     """The foreign key of a REFERENCE that points around a circle, added after
     both tables exist. NO ACTION + DEFERRABLE INITIALLY IMMEDIATE: checked
@@ -638,6 +646,17 @@ def child_cascade_trigger(child: str) -> str:
     import hashlib
 
     return f"arc_child_{hashlib.md5(child.encode()).hexdigest()[:20]}_{child[:20]}"[:63]
+
+
+def child_cascades_off_sql(child: str) -> str:
+    """Takes the DELETE trigger for `child` off every table that carries it. For a child table that is renamed or
+    dropped: a trigger left behind looks for the table under its old name, and no row of that parent can be deleted."""
+    trigger = _sql_literal(child_cascade_trigger(child))
+    return (
+        f"DO $$ DECLARE parent regclass; BEGIN "
+        f"FOR parent IN SELECT tgrelid::regclass FROM pg_trigger WHERE tgname = {trigger} AND NOT tgisinternal LOOP "
+        f"EXECUTE format('DROP TRIGGER %I ON %s', {trigger}, parent); END LOOP; END $$"
+    )
 
 
 def child_foreign_key_sql(child: str, parent: str) -> list[str]:

@@ -1617,6 +1617,8 @@ class PgDbProvider:
                     f"cannot drop these tables: something outside this plugin still references one of them "
                     f"({exc}). Nothing was dropped. Pass force=True to CASCADE — this destroys the dependent object too."
                 ) from exc
+            for table in ordered:  # a child table's parents may belong to a plugin that stays
+                await conn.execute(migrate.ddl.child_cascades_off_sql(table))
             for audit_table in audit_tables:
                 # The trigger itself disappears along with its table (a
                 # trigger is a property of the table it's attached to) — only

@@ -587,103 +587,52 @@ def order_for_clear(
     return order
 
 
-def order_for_create(
-    tables: list[str], ref_columns: dict[tuple[str, str], "ddl.RefColumn"]
-) -> list[str]:
-    """Orders a set of tables so a fresh `arc pgdb migrate` creates a
-    REFERENCE's target table before the table that points to it — the
-    opposite requirement from order_for_clear (§ above), same underlying
-    dependency graph. ddl._user_column_sql renders REFERENCES inline in the
-    CREATE TABLE statement itself, so creating the referencing table first
-    fails outright with an UndefinedTableError the moment its target
-    doesn't exist yet.
-
-    Found the same way order_for_clear's bug was found: `_order_and_link`
-    previously only ordered TABLE (child) schemas after their parents —
-    plain REFERENCE dependencies among non-child tables were never
-    considered at all, and schema files are loaded in sorted filename
-    order (pgdb.model.load_schemas_dir), which has no reason to match
-    dependency order. A schema named "_access_keys.json" referencing
-    "_users.json" sorts before it alphabetically — exactly the failure
-    case this closes.
-
-    Only considers REFERENCE edges where BOTH ends are inside `tables` —
-    matches order_for_clear's own scoping rule (a table already created in
-    an earlier migrate run isn't this ordering's problem).
-
-    A circular REFERENCE dependency no longer stops the migration: the tables
-    that cannot be ordered come last, and reference_cycle_edges() names the
-    REFERENCE fields whose foreign key is added in a second step, after every
-    table exists (order_for_clear still refuses a cycle)."""
-    table_set = set(tables)
-    adjacency: dict[str, set[str]] = {t: set() for t in tables}
-    for (owner, _field), ref in ref_columns.items():
-        if owner in table_set and ref.table in table_set and ref.table != owner:
-            adjacency[ref.table].add(owner)  # ref.table must be created before owner
-
-    indegree = {t: 0 for t in tables}
-    for outs in adjacency.values():
-        for out in outs:
-            indegree[out] += 1
-    heap = sorted(t for t, d in indegree.items() if d == 0)
-    heapq.heapify(heap)
-    order: list[str] = []
-    while heap:
-        t = heapq.heappop(heap)
-        order.append(t)
-        for out in sorted(adjacency[t]):
-            indegree[out] -= 1
-            if indegree[out] == 0:
-                heapq.heappush(heap, out)
-
-    return [*order, *sorted(set(tables) - set(order))]
+#: "`table` needs `target` to exist first": (table, target, the REFERENCE field that says so, or None when `target` is
+#: the parent of the child table `table`).
+_Need = tuple[str, str, str | None]
 
 
-def reference_cycle_edges(
-    tables: list[str], ref_columns: dict[tuple[str, str], "ddl.RefColumn"]
-) -> set[tuple[str, str]]:
-    """The (owning table, REFERENCE field name) pairs that cannot be created
-    inline because their tables point at each other: every edge between the
-    tables order_for_create() could not place. Their foreign keys are added
-    after all tables exist, DEFERRABLE (so a transaction may fill both sides
-    before the keys are checked)."""
-    placed = order_for_create(tables, ref_columns)
-    table_set = set(tables)
-    adjacency: dict[str, set[str]] = {t: set() for t in tables}
-    for (owner, _field), ref in ref_columns.items():
-        if owner in table_set and ref.table in table_set and ref.table != owner:
-            adjacency[ref.table].add(owner)
-    indegree = {t: 0 for t in tables}
-    for outs in adjacency.values():
-        for out in outs:
-            indegree[out] += 1
-    ready = sorted(t for t, d in indegree.items() if d == 0)
-    seen: list[str] = []
-    while ready:
-        t = ready.pop(0)
-        seen.append(t)
-        for out in sorted(adjacency[t]):
-            indegree[out] -= 1
-            if indegree[out] == 0:
-                ready.append(out)
-    stuck = set(placed) - set(seen)
-    return {
-        (owner, field)
-        for (owner, field), ref in ref_columns.items()
-        if owner in stuck and ref.table in stuck and ref.table != owner
-    }
+def _in_circles(needs: list[_Need]) -> set[_Need]:
+    """Those of `needs` that are part of a circle: following them on from the target leads back to the table."""
+    after: dict[str, set[str]] = {}
+    for table, target, _field in needs:
+        after.setdefault(table, set()).add(target)
+
+    def leads_to(start: str, goal: str) -> bool:
+        seen, todo = {start}, [start]
+        while todo:
+            table = todo.pop()
+            if table == goal:
+                return True
+            new = after.get(table, set()) - seen
+            seen |= new
+            todo += new
+        return False
+
+    return {need for need in needs if leads_to(need[1], need[0])}
 
 
 def _order_and_link(
     schemas: list[TableSchema],
-    ref_targets: dict[str, str],
-    ref_columns: dict[tuple[str, str], "ddl.RefColumn"] | None = None,
+    ref_columns: dict[tuple[str, str], "ddl.RefColumn"],
     patches: list[TableSchema] | None = None,
+    *,
+    existing: frozenset[str] = frozenset(),
 ) -> tuple[list[TableSchema], dict[str, list[str]], set[tuple[str, str]]]:
-    """Returns (ordered schemas — parents before children, each bucket
-    itself ordered by REFERENCE dependency via order_for_create so a fresh
-    CREATE TABLE never references a target that doesn't exist yet; parents_of
-    map "child table" -> its parent tables, sorted: none, one or several)."""
+    """Returns (schemas in the order to create them; parents_of map "child table" -> its parent tables, sorted: none,
+    one or several; the REFERENCE fields (table, field) whose foreign key has to wait).
+
+    CREATE TABLE writes its foreign keys inline, so a table comes after every table it needs: the target of each of
+    its REFERENCE fields and, for a child table, its parents. Normal and child tables are ordered together, because
+    either may refer to the other. (Files load in the order of their names, which says nothing about this.)
+
+    Tables may point at each other in a circle. A table that is already in the database (`existing`) need not come
+    first, which opens many circles: the new table is made, then the existing one gets its column. In a circle of
+    new tables the REFERENCE fields are created without their foreign key; it is added once all tables exist,
+    DEFERRABLE, so that a transaction may fill both sides before the keys are checked (order_for_clear still refuses
+    a circle).
+
+    A patch's own fields play no part here: patches are applied after every schema."""
     by_name = schemas_by_table(schemas)
     parents_of: dict[str, list[str]] = {}
     for s in [*schemas, *(patches or [])]:
@@ -692,19 +641,36 @@ def _order_and_link(
             parents_of.setdefault(child_schema.table, []).append(s.table)
     parents_of = {child: sorted(set(names)) for child, names in parents_of.items()}
 
-    parents = [s for s in schemas if not s.child]
-    children = [s for s in schemas if s.child]
+    by_table = {s.table: s for s in schemas}
+    needs: list[_Need] = [
+        (child, parent, None) for child, parents in parents_of.items() for parent in parents if parent in by_table
+    ]
+    for s in schemas:
+        for f in s.fields:
+            ref = ref_columns.get((s.table, f.name))
+            if ref is not None and ref.table in by_table and ref.table != s.table:
+                needs.append((s.table, ref.table, f.name))
+    opened = {need for need in _in_circles(needs) if need[1] in existing}
+    needs = [need for need in needs if need not in opened]
+    waiting = {need for need in _in_circles(needs) if need[2] is not None}
 
-    deferred: set[tuple[str, str]] = set()
-    if ref_columns:
-        by_table = {s.table: s for s in schemas}
-        for bucket in (parents, children):
-            names = [s.table for s in bucket]
-            deferred |= reference_cycle_edges(names, ref_columns)
-        parents = [by_table[t] for t in order_for_create([s.table for s in parents], ref_columns)]
-        children = [by_table[t] for t in order_for_create([s.table for s in children], ref_columns)]
-
-    return [*parents, *children], parents_of, deferred
+    # Kahn's algorithm, by name among those that are ready, so the order is always the same
+    missing: dict[str, set[str]] = {table: set() for table in by_table}
+    for need in needs:
+        if need not in waiting:
+            missing[need[0]].add(need[1])
+    ready = [table for table, targets in missing.items() if not targets]
+    heapq.heapify(ready)
+    order: list[str] = []
+    while ready:
+        done = heapq.heappop(ready)
+        order.append(done)
+        for table, targets in missing.items():
+            if done in targets:
+                targets.remove(done)
+                if not targets:
+                    heapq.heappush(ready, table)
+    return [by_table[t] for t in order], parents_of, {(table, field) for table, _target, field in waiting}
 
 
 # ------------------------------------------------------------------------ #
@@ -896,8 +862,12 @@ def _live_column_matches(column: dict | None, resolved_sql_type: str) -> bool:
     base = resolved_sql_type.split("(")[0]
     if _LIVE_DATA_TYPES.get(base) != column["data_type"]:
         return False
-    match = re.fullmatch(r"VARCHAR\((\d+)\)", resolved_sql_type)
-    return match is None or column.get("character_maximum_length") == int(match.group(1))
+    size = tuple(int(n) for n in re.findall(r"\d+", resolved_sql_type.partition("(")[2]))
+    if base == "VARCHAR":
+        return size == (column["character_maximum_length"],)
+    if base == "NUMERIC":
+        return size == (column["numeric_precision"], column["numeric_scale"])
+    return True
 
 
 async def _refuse_unconvertible(
@@ -1028,12 +998,10 @@ async def _count_orphans(conn: Any, schema: TableSchema, column: str, ref: "ddl.
     )
 
 
-def _column_snapshot_sql(table: str, column: str, *, old_name: str | None = None) -> str:
+def _column_snapshot_sql(table: str, col: str) -> str:
     """INSERT ... SELECT that copies one column's values into _trash
     (drop_type 'Column'), chunked COLUMN_DROP_CHUNK_SIZE rows per entry, as one
-    set-based statement. `old_name` is the column's name in the database right
-    now when a rename in the same plan has not run yet at snapshot time."""
-    col = old_name or column
+    set-based statement."""
     return (
         f'INSERT INTO _trash ("table", drop_type, snapshot, deleted_at) '
         f"SELECT '{_q(table)}', 'Column', "
@@ -1211,6 +1179,123 @@ def check_declaration_clashes(schemas: list[TableSchema], patches: list[TableSch
 # ------------------------------------------------------------------------ #
 # A child table's link to its parent tables
 # ------------------------------------------------------------------------ #
+def _alter_type_op(
+    schema: TableSchema, f: Field, prev: dict, sql_type: str, using: str, note: str, *, column: str
+) -> Op:
+    """The type change of an existing column. `column` is what it is called when the op runs: its old name (prev) or,
+    after a rename in the same plan, the new one."""
+    alter = f'ALTER TABLE "{schema.table}" ALTER COLUMN "{column}"'
+    sql = [
+        # The column is copied to _trash BEFORE it is rewritten, the same safety net a dropped column gets, so a
+        # conversion that loses information can still be undone.
+        _column_snapshot_sql(schema.table, column),
+    ]
+    # Postgres converts a column's default with it, and refuses when it can't ("7" as text to 7). So the default goes
+    # first, and comes back in the new type. A default that is changed or removed is the job of its own op, later on.
+    if prev.get("default") is not None:
+        sql.append(f"{alter} DROP DEFAULT")
+    sql.append(f"{alter} TYPE {sql_type} USING {using}")
+    if prev.get("default") is not None and default_key(f) == prev["default"]:
+        sql.append(f"{alter} SET DEFAULT {ddl.default_sql(f)}")
+    return Op(
+        kind="alter_type",
+        table=schema.table,
+        plugin=schema.plugin,
+        source="patch" if schema.is_patch else "schema",
+        description=f'{schema.table}: ALTER COLUMN "{column}" TYPE {sql_type} {note}; the old values are saved to _trash first',
+        sql=sql,
+        destructive=True,
+    )
+
+
+async def _follow_ref_targets(
+    conn: Any,
+    declared: list[TableSchema],
+    ref_columns: dict[tuple[str, str], "ddl.RefColumn"],
+    *,
+    only_table: str | None,
+) -> tuple[list[Op], list[Op]]:
+    """A REFERENCE to another table's field (`target_field`) has that field's type and length. When the field gets
+    another one, the columns that refer to it follow, or they would refuse values that are valid by now.
+
+    Returns (what to do before anything else, what to do after everything else). The foreign key goes first and comes
+    back last, because Postgres won't have one between two different types, not even for a moment; for a VARCHAR that
+    only changes its length it can stay. The database's own columns are compared, not the registry (which does not know
+    the target's type), so a column left behind by an earlier migration is put right too.
+
+    With `only_table`, that table's own references and those that point at it. The ops belong to the plugin of the
+    field that is referred to: `arc pgdb migrate --plugin` must not change that field and leave the others behind."""
+    plugin_of = {s.table: s.plugin for s in declared if not s.is_patch}
+    before: list[Op] = []
+    after: list[Op] = []
+    seen: set[tuple[str, str]] = set()
+    for schema in declared:
+        for f in schema.fields:
+            if f.type != "REFERENCE" or not f.target_field or (schema.table, f.id) in seen:
+                continue
+            ref = ref_columns[(schema.table, f.name)]
+            if only_table and only_table not in (schema.table, ref.table):
+                continue
+            prev = next(
+                (
+                    row
+                    for row in await introspect.registry_rows(conn, schema.table)
+                    if (row["id"], row["type"]) == (f.id, "REFERENCE")
+                    and (row.get("ref_table"), row.get("ref_field")) == (ref.table, f.target_field)
+                ),
+                None,
+            )
+            live = await introspect.live_columns(conn, schema.table)
+            if prev is None or prev["name"] not in live:
+                continue  # new, or pointed at something else: _diff_table's work
+            column = live[prev["name"]]
+            if ref.sql_type.split("(")[0] not in _LIVE_DATA_TYPES or _live_column_matches(column, ref.sql_type):
+                continue
+            if only_table and only_table != ref.table:
+                target = (await introspect.live_columns(conn, ref.table)).get(ref.column)
+                if not _live_column_matches(target, ref.sql_type):
+                    continue  # the target itself is not changed in this plan
+            seen.add((schema.table, f.id))
+            using = _using_expression(
+                prev["name"],
+                "DATE" if column["data_type"] == "date" else "",
+                "DATETIME" if ref.sql_type == "TIMESTAMPTZ" else "",
+                ref.sql_type,
+            )
+            await _refuse_truncation(conn, schema, f, prev, ref.sql_type, None, live)
+            await _refuse_unconvertible(conn, schema, f, prev, ref.sql_type, using, live)
+            if not (column["data_type"] == "character varying" and ref.sql_type.startswith("VARCHAR(")):
+                base = {"table": schema.table, "plugin": plugin_of[ref.table], "source": "patch" if schema.is_patch else "schema"}
+                keys = await introspect.single_column_constraints(conn, schema.table, [prev["name"]], "f")
+                deferrable = await introspect.deferrable_constraints(conn, schema.table)
+                if keys:
+                    before.append(
+                        Op(
+                            kind="drop_foreign_key",
+                            description=f'{schema.table}: DROP FOREIGN KEY on "{prev["name"]}" (until both sides have the new type)',
+                            sql=[f'ALTER TABLE "{schema.table}" DROP CONSTRAINT "{key}"' for key in keys],
+                            **base,
+                        )
+                    )
+                    after.append(
+                        Op(
+                            kind="add_foreign_key",
+                            description=f'{schema.table}: ADD FOREIGN KEY "{f.name}" -> {ref.table}({ref.column}) again',
+                            sql=[
+                                ddl.deferred_foreign_key_sql(schema.table, f.name, ref)
+                                if deferrable & set(keys)
+                                else ddl.foreign_key_sql(schema.table, f.name, ref)
+                            ],
+                            **base,
+                        )
+                    )
+            note = f"(follows {ref.table}.{ref.column}) — REVIEW: fails if a value cannot be converted"
+            alter = _alter_type_op(schema, f, prev, ref.sql_type, using, note, column=prev["name"])
+            alter.plugin = plugin_of[ref.table]
+            before.append(alter)
+    return before, after
+
+
 async def _diff_parent_link(
     conn: Any, schema: TableSchema, parents: list[str], *, new_table: bool
 ) -> list[Op]:
@@ -1556,8 +1641,8 @@ async def _diff_table(
         # declared names: STRING -> EMAIL (both VARCHAR) is not a change,
         # `length: 255` on a STRING that had no length (already VARCHAR(255)) is
         # not a change, and DECIMAL's precision/scale are part of the type.
-        # Two REFERENCE fields never differ here (the guard above stopped a
-        # retarget).
+        # Two REFERENCE fields never differ here: _follow_ref_targets compares
+        # them with the field they refer to.
         prev_sql_type = _prev_sql_type(prev)
         physical_changed = not (was_reference and f.type == "REFERENCE") and (
             prev_sql_type != resolved_sql_type
@@ -1593,32 +1678,10 @@ async def _diff_table(
             using = _using_expression(f.name, prev["type"], f.type, resolved_sql_type)
             await _refuse_unconvertible(conn, schema, f, prev, resolved_sql_type, using, live)
             lossy = (prev["type"], f.type) in _LOSSY_TYPE_CHANGES
-            ops.append(
-                Op(
-                    kind="alter_type",
-                    table=schema.table,
-                    plugin=schema.plugin,
-                    source=source,
-                    description=(
-                        f'{schema.table}: ALTER COLUMN "{f.name}" TYPE {resolved_sql_type} '
-                        f"(was {prev['type']}) — REVIEW: "
-                        + (
-                            "LOSSY (precision, time of day or value detail is lost); "
-                            if lossy
-                            else "fails if a value cannot be converted; "
-                        )
-                        + "the old values are saved to _trash first"
-                    ),
-                    sql=[
-                        # The column is copied to _trash BEFORE it is rewritten, the
-                        # same safety net a dropped column gets, so a conversion
-                        # that loses information can still be undone.
-                        _column_snapshot_sql(schema.table, f.name, old_name=prev["name"]),
-                        f'ALTER TABLE "{schema.table}" ALTER COLUMN "{f.name}" TYPE {resolved_sql_type} USING {using}',
-                    ],
-                    destructive=True,
-                )
+            note = f"(was {prev['type']}) — REVIEW: " + (
+                "LOSSY (precision, time of day or value detail is lost)" if lossy else "fails if a value cannot be converted"
             )
+            ops.append(_alter_type_op(schema, f, prev, resolved_sql_type, using, note, column=f.name))
         elif f.type == "FLOAT" and live.get(prev["name"], {}).get("data_type") == "real":
             # FLOAT used to be a 4-byte REAL (about 7 digits); it is now DOUBLE
             # PRECISION. A column created before that still is REAL: widening it
@@ -1650,11 +1713,7 @@ async def _diff_table(
                         f'{schema.table}: ADD FOREIGN KEY "{f.name}" -> {ref.table}({ref.column}) '
                         f"— REVIEW: fails if a value matches no row there"
                     ),
-                    sql=[
-                        f'ALTER TABLE "{schema.table}" ADD CONSTRAINT "{schema.table}_{f.name}_fkey" '
-                        f'FOREIGN KEY ("{f.name}") REFERENCES "{ref.table}"("{ref.column}") '
-                        f"ON DELETE RESTRICT"
-                    ],
+                    sql=[ddl.foreign_key_sql(schema.table, f.name, ref)],
                     destructive=True,
                 )
             )
@@ -2001,10 +2060,15 @@ def _rename_table_op(old: str, new: str, plugin: str) -> Op:
         ),
         sql=[
             f'ALTER TABLE "{old}" RENAME TO "{new}"',
+            ddl.child_cascades_off_sql(old),  # the new name's are attached by _diff_parent_link
             f"UPDATE _field_registry SET \"table\" = '{_q(new)}' WHERE \"table\" = '{_q(old)}'",
             f"UPDATE _field_registry SET ref_table = '{_q(new)}' WHERE ref_table = '{_q(old)}'",
             f"UPDATE _unique_together SET \"table\" = '{_q(new)}' WHERE \"table\" = '{_q(old)}'",
             f"UPDATE _index_registry SET \"table\" = '{_q(new)}' WHERE \"table\" = '{_q(old)}'",
+            # so that a row deleted before the rename can still be recovered, and a row's history stays whole
+            f"UPDATE _trash SET \"table\" = '{_q(new)}' WHERE \"table\" = '{_q(old)}'",
+            f"DO $$ BEGIN IF to_regclass('public.\"_audit_{plugin}\"') IS NOT NULL THEN "
+            f"UPDATE \"_audit_{plugin}\" SET \"table\" = '{_q(new)}' WHERE \"table\" = '{_q(old)}'; END IF; END $$",
         ],
     )
 
@@ -2147,7 +2211,7 @@ async def _build_plan(
         [*schemas, *patches], ref_targets
     )  # validates target_field ownership/uniqueness
     ordered, parents_of, deferred_edges = _order_and_link(
-        schemas, ref_targets, ref_columns, patches
+        schemas, ref_columns, patches, existing=await introspect.table_names(conn)
     )
 
     targets = [*ordered, *patches]
@@ -2352,6 +2416,21 @@ async def _build_plan(
         plan.warnings.extend(warns)
         if not skipped:
             applied.append(patch)
+
+    before, after = await _follow_ref_targets(conn, [*ordered, *patches], ref_columns, only_table=only_table)
+    first = next((n for n, op in enumerate(plan.ops) if op.table != "_bootstrap"), len(plan.ops))
+    plan.ops[first:first] = [
+        # what a rename left on the parents before _rename_table_op took it along: no row of them can be deleted
+        Op(
+            kind="drop_trigger",
+            table=table,
+            plugin=next((s.plugin for s in ordered if s.table == table), "pgdb"),
+            description=f"{table}: DROP TRIGGER {trigger} (its child table '{gone}' is not there any more)",
+            sql=[f'DROP TRIGGER IF EXISTS "{trigger}" ON "{table}"'],
+        )
+        for table, trigger, gone in await introspect.lost_child_cascades(conn)
+    ] + before
+    plan.ops.extend(after)
 
     if only_table:
         # Applying ONE table (the Schema Builder does) must still link the child tables it gains or loses: a Child
@@ -2638,6 +2717,7 @@ async def _dropped_table_ops(
                     # now-moot constraint and gets its own snapshot+drop
                     # normally when its own turn comes.
                     f'DROP TABLE IF EXISTS "{table}" CASCADE',
+                    ddl.child_cascades_off_sql(table),
                     f"DELETE FROM _field_registry WHERE \"table\" = '{_q(table)}'",
                     f"DELETE FROM _unique_together WHERE \"table\" = '{_q(table)}'",
                     f"DELETE FROM _index_registry WHERE \"table\" = '{_q(table)}'",

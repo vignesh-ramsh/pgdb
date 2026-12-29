@@ -27,6 +27,12 @@ async def table_exists(conn: Any, table: str) -> bool:
     return bool(row)
 
 
+async def table_names(conn: Any) -> frozenset[str]:
+    """Every table there is."""
+    rows = await conn.fetch("select table_name from information_schema.tables where table_schema = 'public'")
+    return frozenset(r["table_name"] for r in rows)
+
+
 async def registry_rows(conn: Any, table: str) -> list[dict]:
     """Every _field_registry row for `table`, keyed by field id — this is
     "the schema as of the last successful migration". On a genuinely
@@ -81,7 +87,7 @@ async def live_columns(conn: Any, table: str) -> dict[str, dict]:
     name — used only for drift warnings (§ module docstring), never for
     diffing itself."""
     rows = await conn.fetch(
-        "select column_name, data_type, is_nullable, character_maximum_length "
+        "select column_name, data_type, is_nullable, character_maximum_length, numeric_precision, numeric_scale "
         "from information_schema.columns "
         "where table_schema = 'public' and table_name = $1",
         table,
@@ -172,6 +178,19 @@ async def trigger_args(conn: Any, table: str, trigger: str) -> list[str] | None:
     return [a.decode() for a in bytes(row["tgargs"]).split(b"\x00")[: row["tgnargs"]]]
 
 
+async def lost_child_cascades(conn: Any) -> list[tuple[str, str, str]]:
+    """(table, trigger, child table) for each DELETE trigger of a child table that does not exist any more."""
+    rows = await conn.fetch(
+        "select t.relname::text as name, g.tgname::text as trigger, g.tgargs from pg_trigger g "
+        "join pg_class t on t.oid = g.tgrelid join pg_namespace n on n.oid = t.relnamespace "
+        "join pg_proc p on p.oid = g.tgfoid "
+        "where n.nspname = 'public' and p.proname = 'arc_child_cascade' and g.tgnargs = 1 order by 1, 2"
+    )
+    named = [(r["name"], r["trigger"], bytes(r["tgargs"]).split(b"\x00")[0].decode()) for r in rows]
+    there = await table_names(conn) if named else frozenset()
+    return [row for row in named if row[2] not in there]
+
+
 async def single_column_constraints(
     conn: Any, table: str, columns: list[str], kind: str
 ) -> list[str]:
@@ -193,6 +212,17 @@ async def single_column_constraints(
         kind,
     )
     return [r["conname"] for r in rows]
+
+
+async def deferrable_constraints(conn: Any, table: str) -> set[str]:
+    """Names of the constraints of `table` that a transaction may defer."""
+    rows = await conn.fetch(
+        "select c.conname::text from pg_constraint c join pg_class t on t.oid = c.conrelid "
+        "join pg_namespace n on n.oid = t.relnamespace "
+        "where n.nspname = 'public' and t.relname = $1 and c.condeferrable",
+        table,
+    )
+    return {r["conname"] for r in rows}
 
 
 async def parent_foreign_keys(conn: Any, table: str) -> list[dict]:
