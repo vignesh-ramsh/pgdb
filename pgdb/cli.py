@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import shutil
 import time
@@ -23,6 +24,7 @@ import warnings
 from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import quote_plus, unquote, urlparse
+from uuid import UUID
 
 import asyncpg
 import typer
@@ -1009,70 +1011,91 @@ def trash_recover(
         ..., help="The _trash row's own id (not the original document's)."
     ),
 ) -> None:
-    """Recover a _trash entry: Row/Table entries are re-inserted as-is;
-    a Column entry's snapshot is a jsonb ARRAY covering up to
-    pgdb.migrate.COLUMN_DROP_CHUNK_SIZE rows (one _trash entry = one
-    chunk of the dropped column, not one row) — recovering it updates
-    every row in that chunk back onto its original row in one set-based
-    UPDATE, not just a single row."""
+    """Put a _trash entry back: a deleted row, a row of a dropped table, or the values of a dropped column. The table
+    (or the column) must exist again: add it back to its schema and run `arc pgdb migrate` first. Either the entry is
+    put back and marked as restored, or nothing changes and the reason is shown.
+
+    One Column entry holds up to pgdb.migrate.COLUMN_DROP_CHUNK_SIZE rows, so a big table has several."""
+    try:
+        entry_id = UUID(trash_id)
+    except ValueError:
+        err_console.print(f"'{escape(trash_id)}' is not the id of a _trash entry. `arc pgdb trash list` shows them.")
+        raise typer.Exit(code=1) from None
     dsn = _dsn()
 
-    async def _run():
+    async def _run() -> str:
         conn = await asyncpg.connect(dsn)
         try:
-            row = await conn.fetchrow("SELECT * FROM _trash WHERE id = $1", trash_id)
-            if row is None:
-                err_console.print(f"No _trash entry with id '{trash_id}'.")
-                raise typer.Exit(code=1)
-            if row["restored_at"] is not None:
-                err_console.print(
-                    f"_trash entry '{trash_id}' was already restored at {row['restored_at']}."
-                )
-                raise typer.Exit(code=1)
-
-            import json
-
-            raw_snapshot = row["snapshot"]
-            snapshot_text = (
-                raw_snapshot if isinstance(raw_snapshot, str) else json.dumps(raw_snapshot)
-            )
-            table = row["table"]
-
-            # jsonb_populate_record does server-side, per-column type
-            # coercion (timestamps, uuids, ints, ...) — this connection has
-            # no custom codecs registered (unlike arc.pgdb's own pool), so
-            # the snapshot's ISO-formatted strings etc. would otherwise fail
-            # to bind as native Python types on the client side.
-            if row["drop_type"] in ("Row", "Table"):
-                await conn.execute(
-                    f'INSERT INTO "{table}" '
-                    f'SELECT * FROM jsonb_populate_record(null::"{table}", $1::jsonb) '
-                    f"ON CONFLICT (id) DO NOTHING",
-                    snapshot_text,
-                )
-            else:  # Column
-                # snapshot is a jsonb ARRAY of {"_row_id": ..., "<col>": ...}
-                # objects (one per row in this chunk) — jsonb_array_elements
-                # unpacks it back into one row per element, and
-                # jsonb_populate_record infers "col"'s real type from the
-                # table's own (by-now re-added) column, same trick the
-                # Row/Table branch above uses. _row_id has no matching
-                # column on this table (the real PK is "id"), so it's
-                # pulled out directly via ->> rather than through
-                # jsonb_populate_record, which would just silently drop it.
-                snapshot = json.loads(snapshot_text)
-                col = next(k for k in snapshot[0] if k != "_row_id")
-                await conn.execute(
-                    f'UPDATE "{table}" t '
-                    f'SET "{col}" = (jsonb_populate_record(null::"{table}", elem))."{col}" '
-                    f"FROM jsonb_array_elements($1::jsonb) AS elem "
-                    f"WHERE t.id = (elem->>'_row_id')::uuid",
-                    snapshot_text,
-                )
-
-            await conn.execute("UPDATE _trash SET restored_at = now() WHERE id = $1", trash_id)
+            async with conn.transaction():
+                return await _recover(conn, entry_id)
         finally:
             await conn.close()
 
-    asyncio.run(_run())
-    console.print(f"[bold green]Recovered _trash entry {trash_id}.[/bold green]")
+    try:
+        message = asyncio.run(_run())
+    except _CannotRecover as exc:
+        err_console.print(escape(f"Nothing was recovered: {exc}"))
+        raise typer.Exit(code=1) from None
+    console.print(f"[bold green]Recovered _trash entry {entry_id}[/bold green]{escape(message)}")
+
+
+class _CannotRecover(Exception):
+    """Why a _trash entry cannot be put back. Ends the transaction, so the entry can be recovered later."""
+
+
+async def _recover(conn: asyncpg.Connection, entry_id: UUID) -> str:
+    """Put the entry back and mark it, in the caller's transaction. Returns what to add to the success message."""
+    # locked: of two people recovering the same entry, the second finds it restored
+    row = await conn.fetchrow("SELECT * FROM _trash WHERE id = $1 FOR UPDATE", entry_id)
+    if row is None:
+        raise _CannotRecover(f"there is no _trash entry with id '{entry_id}'.")
+    if row["restored_at"] is not None:
+        raise _CannotRecover(f"this entry was already restored at {row['restored_at']}.")
+    table, snapshot = row["table"], row["snapshot"]
+    # for the table's change history: a row put back is recorded as restored, and by whom
+    await conn.execute(
+        "SELECT set_config('arc.audit_event', 'restored', true), set_config('arc.audit_by', $1, true)", cli_actor()
+    )
+    message = "."
+    # jsonb_populate_record turns the snapshot's texts into each column's type on the server: this connection has none
+    # of arc.pgdb's codecs.
+    try:
+        if row["drop_type"] in ("Row", "Table"):
+            put_back = await conn.fetchval(
+                f'INSERT INTO "{table}" SELECT * FROM jsonb_populate_record(null::"{table}", $1::jsonb) '
+                f"ON CONFLICT (id) DO NOTHING RETURNING id",
+                snapshot,
+            )
+            if put_back is None:
+                raise _CannotRecover(f"'{table}' already has a row with this id. Delete that row first.")
+        else:  # Column: an array of {"_row_id": ..., "<column>": ...}
+            values = json.loads(snapshot)
+            column = next(key for key in values[0] if key != "_row_id")
+            done = await conn.execute(
+                f'UPDATE "{table}" t SET "{column}" = (jsonb_populate_record(null::"{table}", elem))."{column}" '
+                f"FROM jsonb_array_elements($1::jsonb) AS elem WHERE t.id = (elem->>'_row_id')::uuid",
+                snapshot,
+            )
+            updated = int(done.split()[-1])
+            if updated == 0:
+                raise _CannotRecover(f"none of the {len(values)} row(s) of '{table}' it belongs to exists any more.")
+            if updated < len(values):
+                message = f": '{column}' of {updated} of {len(values)} rows. The other rows no longer exist."
+    except asyncpg.UndefinedTableError:
+        raise _CannotRecover(
+            f"the table '{table}' does not exist. Add it back to its schema and run `arc pgdb migrate` first."
+        ) from None
+    except asyncpg.UndefinedColumnError:
+        raise _CannotRecover(
+            f"'{table}' has no column '{column}'. Add it back to its schema and run `arc pgdb migrate` first."
+        ) from None
+    except asyncpg.UniqueViolationError as exc:
+        raise _CannotRecover(
+            f"another row of '{table}' has the same value ({exc.detail}). Change or delete that row first."
+        ) from None
+    except asyncpg.ForeignKeyViolationError as exc:
+        raise _CannotRecover(f"it points at a row that does not exist ({exc.detail}). Recover that row first.") from None
+    except (asyncpg.IntegrityConstraintViolationError, asyncpg.DataError) as exc:
+        raise _CannotRecover(f"'{table}' no longer accepts it as it was: {exc}") from None
+    await conn.execute("UPDATE _trash SET restored_at = now() WHERE id = $1", entry_id)
+    return message

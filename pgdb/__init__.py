@@ -1606,31 +1606,27 @@ class PgDbProvider:
         if dry_run:
             return {"tables": ordered, "audit_tables": audit_tables, "row_counts": row_counts}
 
-        for table in all_tables:
-            await self._drop_table_for_wipe(table, force=force)
-        for audit_table in audit_tables:
-            # The trigger itself disappears along with its table (a
-            # trigger is a property of the table it's attached to) — only
-            # the shared trigger FUNCTION is a separate object that
-            # outlives it and needs its own cleanup.
-            await self.execute(f'DROP FUNCTION IF EXISTS "arc_audit_{audit_names[audit_table]}"() CASCADE')
-
-        await self.execute('DELETE FROM _field_registry WHERE "table" = ANY($1)', all_tables)
-        await self.execute('DELETE FROM _unique_together WHERE "table" = ANY($1)', all_tables)
-        await self.execute('DELETE FROM _patch_history WHERE "table" = ANY($1)', all_tables)
+        # One transaction: every table goes, with what is written down about it, or none does. One statement for the
+        # tables, so that links between them are no obstacle in whichever order they come.
+        listed = ", ".join(f'"{table}"' for table in all_tables)
+        async with self.acquire() as conn, conn.transaction():
+            try:
+                await conn.execute(f"DROP TABLE {listed}" + (" CASCADE" if force else ""))
+            except asyncpg.exceptions.DependentObjectsStillExistError as exc:
+                raise migrate.MigrationError(
+                    f"cannot drop these tables: something outside this plugin still references one of them "
+                    f"({exc}). Nothing was dropped. Pass force=True to CASCADE — this destroys the dependent object too."
+                ) from exc
+            for audit_table in audit_tables:
+                # The trigger itself disappears along with its table (a
+                # trigger is a property of the table it's attached to) — only
+                # the shared trigger FUNCTION is a separate object that
+                # outlives it and needs its own cleanup.
+                await conn.execute(f'DROP FUNCTION IF EXISTS "arc_audit_{audit_names[audit_table]}"() CASCADE')
+            for registry in ("_field_registry", "_unique_together", "_index_registry", "_patch_history"):
+                await conn.execute(f'DELETE FROM {registry} WHERE "table" = ANY($1)', all_tables)
 
         return {"tables": ordered, "audit_tables": audit_tables, "row_counts": row_counts}
-
-    async def _drop_table_for_wipe(self, table: str, *, force: bool) -> None:
-        try:
-            await self.execute(f'DROP TABLE "{table}"')
-        except asyncpg.exceptions.DependentObjectsStillExistError as exc:
-            if not force:
-                raise migrate.MigrationError(
-                    f"cannot drop '{table}': something outside this plugin still references it "
-                    f"({exc}). Pass force=True to CASCADE — this destroys the dependent object too."
-                ) from exc
-            await self.execute(f'DROP TABLE "{table}" CASCADE')
 
     async def get(self, table: str, id: UUID, *, conn: Any = None) -> dict | None:
         table = self.schema(table).table
