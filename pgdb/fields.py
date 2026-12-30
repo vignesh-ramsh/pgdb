@@ -94,6 +94,8 @@ MAX_STRING_LENGTH = 10_485_760
 FIELD_ID_RE = re.compile(r"^[A-Z]{2}[0-9]{2}$")
 
 _LENGTH_TYPES = frozenset({"STRING", "EMAIL", "PHONE", "SELECT"})
+_TEXT_RULE_TYPES = _LENGTH_TYPES - {"SELECT"}  # a SELECT's values are its options, so a shortest text means nothing
+_PHONE_LENGTHS = (6, 21)  # what pgdb.validation's phone pattern can match: 6 to 20 characters, and a "+" before them
 _BOOL_WORDS = frozenset({"true", "false", "t", "f", "yes", "no", "y", "n", "on", "off", "1", "0"})
 _INT_LIMITS = {"INT": 2_147_483_647, "BIGINT": 9_223_372_036_854_775_807}
 _NOW_DEFAULTS = frozenset({"now", "now()", "current_timestamp", "today", "current_date"})
@@ -152,7 +154,10 @@ class Field:
     # on a "system": true schema (enforced in pgdb.model,
     # which is where "exactly one per schema" is checked too
     # — needs every field at once, not just this one).
-    length: int | None = None
+    length: int | None = None  # the longest text: the column is VARCHAR(length)
+    # The shortest text ("length": {"gte": 3}). Not part of the column: pgdb.validation checks it before every write,
+    # so changing it needs no migration, and a row that is already shorter stays until its next edit.
+    min_length: int | None = None
     precision: int | None = None
     scale: int | None = None
     default: Any = None
@@ -227,6 +232,45 @@ class Field:
         return list(self.options or ())
 
 
+def parse_length(raw: Any, *, ftype: str, where: str) -> tuple[int | None, int | None]:
+    """(shortest, longest) that a field's `length` asks for. A plain number is the longest, as is {"lte": 20};
+    {"gte": 3} is the shortest and {"eq": 10} both. No longest means DEFAULT_STRING_LENGTH. On a type that has no
+    length a plain number is ignored (older files hold some); a rule is refused, because it would do nothing."""
+    if not isinstance(raw, dict):
+        if raw is not None and ftype in _LENGTH_TYPES:
+            _check_length(raw, "'length'", where)
+        return None, raw
+
+    if ftype not in _LENGTH_TYPES:
+        raise FieldError(f"{where}: a 'length' rule is only valid for {', '.join(sorted(_LENGTH_TYPES))} (got {ftype}).")
+    rules = {key: value for key, value in raw.items() if value is not None}
+    if not rules or not rules.keys() <= {"gte", "lte", "eq"}:
+        raise FieldError(f"{where}: 'length' takes a number, or 'gte', 'lte' or 'eq' (got {raw!r}).")
+    for key, value in rules.items():
+        _check_length(value, f"'{key}' in 'length'", where)
+    if "eq" in rules and len(rules) > 1:
+        raise FieldError(f"{where}: 'eq' in 'length' already sets both ends, so it can't be used with 'gte' or 'lte'.")
+    if ftype not in _TEXT_RULE_TYPES and rules.keys() != {"lte"}:
+        raise FieldError(f"{where}: a SELECT holds one of its options, so its 'length' can't have 'gte' or 'eq'.")
+
+    shortest = rules.get("gte", rules.get("eq"))
+    longest = rules.get("lte", rules.get("eq"))
+    ceiling = longest or DEFAULT_STRING_LENGTH
+    if shortest is not None and shortest > ceiling:
+        hint = "" if longest else ", the longest when 'lte' is not given"
+        raise FieldError(f"{where}: 'gte' in 'length' ({shortest}) is more than {ceiling}{hint}.")
+    if ftype == "PHONE" and ((shortest or 0) > _PHONE_LENGTHS[1] or ceiling < _PHONE_LENGTHS[0]):
+        raise FieldError(
+            f"{where}: a phone number has {_PHONE_LENGTHS[0]} to {_PHONE_LENGTHS[1]} characters, so none fits this 'length'."
+        )
+    return shortest, longest
+
+
+def _check_length(value: Any, what: str, where: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_STRING_LENGTH:
+        raise FieldError(f"{where}: {what} must be a whole number from 1 to {MAX_STRING_LENGTH:,} (got {value!r}).")
+
+
 def parse_field(raw: dict, *, table: str, index: int) -> Field:
     """Parse+validate one raw field dict from a schema file into a Field."""
     where = f"schema '{table}', field #{index + 1}"
@@ -269,7 +313,7 @@ def parse_field(raw: dict, *, table: str, index: int) -> Field:
     group = raw.get("group")
     if group is not None and (not isinstance(group, str) or not group.strip()):
         raise FieldError(f"{where}: 'group', when given, must be a non-empty string.")
-    length = raw.get("length")
+    min_length, length = parse_length(raw.get("length"), ftype=ftype, where=where)
     precision = raw.get("precision")
     scale = raw.get("scale")
     default = raw.get("default")
@@ -325,12 +369,6 @@ def parse_field(raw: dict, *, table: str, index: int) -> Field:
         options = tuple(options)
     elif options is not None:
         raise FieldError(f"{where}: 'options' is only valid for type SELECT.")
-    if length is not None and ftype in _LENGTH_TYPES:
-        if isinstance(length, bool) or not isinstance(length, int) or not 1 <= length <= MAX_STRING_LENGTH:
-            raise FieldError(
-                f"{where}: 'length' must be a whole number from 1 to {MAX_STRING_LENGTH:,} "
-                f"(got {length!r})."
-            )
     if ftype in RELATIONAL_TYPES and not target:
         raise FieldError(
             f"{where}: type {ftype} requires 'target' (the table/child-schema it points to)."
@@ -351,7 +389,7 @@ def parse_field(raw: dict, *, table: str, index: int) -> Field:
             # so every other file only ever has to handle one case
             # ("None means id"), not two spellings of it.
 
-    validate_default(default, ftype=ftype, length=length, options=options, where=where)
+    validate_default(default, ftype=ftype, length=length, options=options, where=where, min_length=min_length)
 
     return Field(
         id=field_id,
@@ -361,6 +399,7 @@ def parse_field(raw: dict, *, table: str, index: int) -> Field:
         unique=unique,
         primary_key=primary_key,
         length=length,
+        min_length=min_length,
         precision=precision,
         scale=scale,
         default=default,
@@ -376,7 +415,7 @@ def parse_field(raw: dict, *, table: str, index: int) -> Field:
 
 
 def validate_default(
-    default: Any, *, ftype: str, length: int | None, options: Any, where: str
+    default: Any, *, ftype: str, length: int | None, options: Any, where: str, min_length: int | None = None
 ) -> None:
     """A declared default must be something the column can hold: the right
     kind of value for the type, within the length, and (SELECT) one of the
@@ -396,6 +435,8 @@ def validate_default(
         limit = {"TEXT": None, "FILE": 32}.get(ftype, length or DEFAULT_STRING_LENGTH)
         if limit is not None and len(default) > limit:
             bad(f"it is {len(default)} characters long and the length is {limit}")
+        if min_length is not None and len(default) < min_length:
+            bad(f"it is {len(default)} characters long and the shortest allowed is {min_length}")
         if ftype == "SELECT" and default not in (options or ()):
             bad(f"it must be one of the options {list(options or ())}")
     elif ftype == "BOOLEAN":

@@ -1,8 +1,9 @@
 """
 pgdb.validation
 -------------------
-App-tier field validation — for the types that have no DB-level guarantee
-(fields.APP_VALIDATED_TYPES): EMAIL, PHONE, SELECT, TABLE. REFERENCE needs
+App-tier field validation — for what has no DB-level guarantee: the types
+in fields.APP_VALIDATED_TYPES (EMAIL, PHONE, SELECT, TABLE) and a text's
+shortest length (Field.min_length). REFERENCE needs
 no entry here — it's a real FK constraint, the DB already enforces it.
 
 Run from PgDbProvider.insert()/update() (see pgdb/__init__.py) so real
@@ -72,7 +73,7 @@ def validate_row(schema: TableSchema, data: dict[str, Any]) -> None:
     fields: list[str] = []
 
     for f in schema.fields:
-        if f.type not in ("EMAIL", "PHONE", "SELECT"):
+        if f.type not in ("EMAIL", "PHONE", "SELECT") and f.min_length is None:
             continue
         value = data.get(f.name)
         if value is None:
@@ -84,6 +85,13 @@ def validate_row(schema: TableSchema, data: dict[str, Any]) -> None:
         elif f.type == "PHONE" and not _PHONE_RE.match(str(value)):
             problems.append(f"'{f.name}': '{value}' is not a valid phone number.")
             public.append(f"{_quoted(f.name)} is not a valid phone number.")
+            fields.append(f.name)
+        elif f.min_length is not None and isinstance(value, str) and len(value) < f.min_length:
+            # A text that is too long, or no text at all, is _storage_problem's to refuse.
+            count = f"{f.min_length} character{'' if f.min_length == 1 else 's'}"
+            sentence = f"must be exactly {count}." if f.min_length == f.length else f"is too short (minimum: {count})."
+            problems.append(f"'{f.name}': {len(value)} characters, at least {f.min_length} needed (got {value!r}).")
+            public.append(f"{_quoted(f.name)} {sentence}")
             fields.append(f.name)
         elif f.type == "SELECT":
             options = f.options_list()

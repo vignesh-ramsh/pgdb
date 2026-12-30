@@ -73,6 +73,15 @@ class UniqueTogetherSpec(Struct, forbid_unknown_fields=True):
     fields: list[str]
 
 
+class LengthSpec(Struct, forbid_unknown_fields=True):
+    """`length` as rules instead of one number: {"gte": 3, "lte": 20}, or {"eq": 10}. Which may be combined is
+    pgdb.fields.parse_length's to say."""
+
+    gte: int | None = None
+    lte: int | None = None
+    eq: int | None = None
+
+
 class FieldSpec(Struct, forbid_unknown_fields=True):
     name: str
     type: FieldType
@@ -93,7 +102,7 @@ class FieldSpec(Struct, forbid_unknown_fields=True):
     # this repo, which is what surfaced this. msgspec.field(name=...) keeps
     # the JSON key spelled "list" without the Python attribute needing to be.
     list_view: bool = msgspec.field(name="list", default=True)
-    length: int | None = None
+    length: int | LengthSpec | None = None  # a plain number is the longest text, the same as {"lte": n}
     precision: int | None = None
     scale: int | None = None
     default: Any = None
@@ -156,6 +165,7 @@ __all__ = [
     "FieldSpec",
     "FieldType",
     "IndexSpec",
+    "LengthSpec",
     "PatchFileSpec",
     "SchemaFileSpec",
     "UniqueTogetherSpec",
