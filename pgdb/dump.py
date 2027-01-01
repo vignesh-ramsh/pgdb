@@ -12,6 +12,7 @@ where any local user can read it out of /proc/<pid>/cmdline or `ps`.
 from __future__ import annotations
 
 import asyncio
+import getpass
 import glob
 import os
 import re
@@ -20,7 +21,7 @@ import subprocess
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urlparse
 
 import asyncpg
 from arc import permissions
@@ -163,9 +164,9 @@ def _look(dsn: str) -> tuple[int, set[str], set[str]]:
         raise DumpError(f"cannot reach the database: {exc or type(exc).__name__}") from exc
 
 
-def dump(dsn: str, out: Path, *, tables: Sequence[str] = ()) -> None:
+def dump(dsn: str, out: Path, *, tables: Sequence[str] = (), snapshot: str | None = None) -> None:
     """pg_dump the database (or only `tables`) to `out` in the custom format (compressed, and what
-    pg_restore needs for selective restores)."""
+    pg_restore needs for selective restores). `snapshot`: read the data as that exported snapshot sees it."""
     tool = client_tool("pg_dump", _look(dsn)[0])
     existed = out.exists()
     permissions.ensure_private_file(out)  # holds every row, password hashes included
@@ -173,12 +174,123 @@ def dump(dsn: str, out: Path, *, tables: Sequence[str] = ()) -> None:
     argv = [tool, "-Fc", "-f", str(out), *args, dbname]
     for table in tables:
         argv += ["-t", table]
+    if snapshot:
+        argv += [f"--snapshot={snapshot}"]
     try:
         _run(argv, env, "pg_dump")
     except DumpError:
         if not existed:  # an empty file would look like a backup
             out.unlink(missing_ok=True)
         raise
+
+
+async def _row_counts(conn: asyncpg.Connection) -> dict[str, int]:
+    tables = await conn.fetch("SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY 1")
+    return {t: await conn.fetchval('SELECT count(*) FROM public."' + t.replace('"', '""') + '"') for (t,) in tables}
+
+
+def dump_and_count(dsn: str, out: Path) -> dict[str, int]:
+    """dump(), and how many rows each table has in it. Both read one snapshot, so the numbers are exactly those of the
+    dump however busy the database is."""
+
+    async def run() -> dict[str, int]:
+        conn = await asyncpg.connect(dsn, timeout=10)
+        try:
+            async with conn.transaction(isolation="repeatable_read", readonly=True):
+                await conn.execute("SET LOCAL idle_in_transaction_session_timeout = 0; SET LOCAL statement_timeout = 0")
+                snapshot = await conn.fetchval("SELECT pg_export_snapshot()")
+                await asyncio.to_thread(dump, dsn, out, snapshot=snapshot)
+                return await _row_counts(conn)
+        finally:
+            await conn.close()
+
+    try:
+        return asyncio.run(run())
+    except (OSError, asyncpg.PostgresError, asyncpg.InterfaceError) as exc:
+        raise DumpError(f"cannot read the database: {exc or type(exc).__name__}") from exc
+
+
+class NoTrial(Exception):
+    """This server does not let us make a database to try a restore in. Says why."""
+
+
+#: What a trial restore's database is called: this and the name of the real one.
+TRIAL_PREFIX = "arc_restore_check_"
+
+
+def restore_trial(dsn: str, dump_file: Path) -> dict[str, int]:
+    """Restore the whole dump into a new database beside the one `dsn` names, count the rows of each table there, and
+    drop it again. The real database is not touched. NoTrial when nobody we can sign in as may create a database."""
+    parts = urlparse(dsn)
+    name = (TRIAL_PREFIX + unquote(parts.path.lstrip("/")))[:63]
+    trial_dsn = parts._replace(path="/" + quote(name, safe="")).geturl()
+    quoted = '"' + name.replace('"', '""') + '"'
+    drop = f"DROP DATABASE IF EXISTS {quoted} WITH (FORCE)"
+
+    async def create() -> tuple[str, list[str]]:
+        """Creates it, empty. Returns who may drop it again, and the extensions of the real one."""
+        real = await asyncpg.connect(dsn, timeout=10)
+        try:
+            owner = await real.fetchval("SELECT quote_ident(current_user)")
+            extensions = [r[0] for r in await real.fetch("SELECT quote_ident(extname) FROM pg_extension")]
+        finally:
+            await real.close()
+        admin_dsn = await _who_may_create(dsn)
+        await _run_sql(admin_dsn, drop, f"CREATE DATABASE {quoted} OWNER {owner} TEMPLATE template0")  # drop: left by a run that was killed
+        return admin_dsn, extensions
+
+    async def count() -> dict[str, int]:
+        conn = await asyncpg.connect(trial_dsn, timeout=10)
+        try:
+            return await _row_counts(conn)
+        finally:
+            await conn.close()
+
+    try:
+        admin_dsn, extensions = asyncio.run(create())
+        try:
+            inside = urlparse(admin_dsn)._replace(path=urlparse(trial_dsn).path).geturl()
+            try:
+                asyncio.run(_run_sql(inside, *(f"CREATE EXTENSION IF NOT EXISTS {name} CASCADE" for name in extensions)))
+            except asyncpg.PostgresError as exc:  # for an administrator only, or allowed in one database of the server
+                raise NoTrial(f"an extension of the database cannot be added to a second one ({exc})") from exc
+            restore(trial_dsn, dump_file, replace=False, portable=True)
+            return asyncio.run(count())
+        finally:
+            asyncio.run(_run_sql(admin_dsn, drop))
+    except (OSError, asyncpg.PostgresError, asyncpg.InterfaceError) as exc:
+        raise DumpError(f"the trial restore failed: {exc or type(exc).__name__}") from exc
+
+
+async def _run_sql(dsn: str, *statements: str) -> None:
+    conn = await asyncpg.connect(dsn, timeout=10)
+    try:
+        for statement in statements:
+            await conn.execute(statement)
+    finally:
+        await conn.close()
+
+
+async def _who_may_create(dsn: str) -> str:
+    """A DSN that may create databases: the project's own, or for a PostgreSQL on this machine the user this runs as,
+    who often owns it (Homebrew, Postgres.app)."""
+    candidates = [(dsn, "rolcreatedb OR rolsuper")]
+    parts = urlparse(dsn)
+    if parts.hostname in (None, "localhost", "127.0.0.1", "::1"):
+        port = f":{parts.port}" if parts.port else ""
+        host = "127.0.0.1" if parts.hostname != "::1" else "[::1]"
+        candidates.append((f"postgresql://{quote(getpass.getuser(), safe='')}@{host}{port}/postgres", "rolsuper"))
+    for candidate, may in candidates:
+        try:
+            conn = await asyncpg.connect(candidate, timeout=10)
+        except (OSError, asyncpg.PostgresError, asyncpg.InterfaceError):
+            continue
+        try:
+            if await conn.fetchval(f"SELECT {may} FROM pg_roles WHERE rolname = current_user"):
+                return candidate
+        finally:
+            await conn.close()
+    raise NoTrial("the database user may not create databases (an administrator can allow it: ALTER ROLE ... CREATEDB)")
 
 
 #: One line of `pg_restore --list`: "3857; 1259 17865 INDEX public idx_job_log_status arc_user"

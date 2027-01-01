@@ -3,9 +3,13 @@ needs ARC_TEST_PG_DSN). The full backup, `arc backup`, is tested in the kernel's
 
 import subprocess
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
+from arc.settings import SettingsManager
 from arc.testing import arc_command, live_project
+
+from pgdb import dump
 
 
 @pytest.fixture(scope="module")
@@ -116,3 +120,46 @@ def test_a_restore_asks_first(project, tmp_path, answer, code):
     assert asked.returncode == code and "EVERY table" in asked.stdout, asked.stdout + asked.stderr
     kept = project.sql("SELECT customer FROM trialorder WHERE number = 'order4'") == [("since then",)]
     assert kept == (code == 1)
+
+
+TRIAL_DATABASES = "SELECT count(*) FROM pg_database WHERE datname LIKE 'arc\\_restore\\_check\\_%'"
+
+
+@pytest.fixture
+def counted(project, tmp_path, monkeypatch):
+    """The project's DSN, a dump of it and the rows it holds, with the PostgreSQL tools of the right version on PATH."""
+    monkeypatch.setenv("PATH", project.env["PATH"])
+    dsn = SettingsManager(project.root / ".arc").get("pgdb_dsn", reveal=True) or project.env["ARC_SECRET_PGDB_DSN"]
+    path = tmp_path / "a.dump"
+    return dsn, path, dump.dump_and_count(dsn, path)
+
+
+def test_a_trial_restore_holds_every_row_and_leaves_nothing(project, counted):
+    dsn, path, rows = counted
+    before = project.database_content()
+    assert rows["trialnote"] == 1 and rows["trialorder"] >= 49
+    project.sql("INSERT INTO trialnote (title) VALUES ('added after the dump')")
+    assert dump.restore_trial(dsn, path) == rows
+    project.sql("DELETE FROM trialnote WHERE title = 'added after the dump'")
+    project.sql("DELETE FROM _trash")
+    assert [line for line in before if "_trash" not in line] == [line for line in project.database_content() if "_trash" not in line]
+    assert project.sql(TRIAL_DATABASES) == [(0,)]
+
+
+def test_a_dump_that_does_not_restore_is_an_error_and_leaves_nothing(project, counted):
+    dsn, path, _ = counted
+    path.write_bytes(path.read_bytes()[:-2000])
+    with pytest.raises(dump.DumpError):
+        dump.restore_trial(dsn, path)
+    assert project.sql(TRIAL_DATABASES) == [(0,)]
+
+
+def test_a_user_who_may_not_create_a_database_is_told(project, counted, monkeypatch):
+    dsn, path, _ = counted
+    project.sql("CREATE ROLE trial_limited LOGIN")
+    monkeypatch.setattr(dump.getpass, "getuser", lambda: "trial_nobody")
+    try:
+        with pytest.raises(dump.NoTrial, match="may not create databases"):
+            dump.restore_trial(urlsplit(dsn)._replace(netloc=f"trial_limited@{urlsplit(dsn).netloc.rsplit('@', 1)[-1]}").geturl(), path)
+    finally:
+        project.sql("DROP ROLE trial_limited")
